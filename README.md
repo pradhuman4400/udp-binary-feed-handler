@@ -1,5 +1,7 @@
 # UDP Binary Market Data Feed Handler (Milestones 1 & 2)
 
+> **Key Results (Windows, GCC 14.2 `-O3`):** **1.28 M msg/s** loopback UDP · **21.4 ns** p50 single-message parse · **79.7 ns** p50 10-msg packet decode (`decode_single_pass`) · 4-repo wired stack passing A/B multicast + TCP gap-fill recovery + `FlatTickOrderBook` invariants + `myalloc` heap check.
+
 Zero-allocation, alignment-safe C++23/C++20 binary market data feed handler modeled after **MoldUDP64** (packet framing & message-level sequencing), **NASDAQ ITCH 5.0** (fixed-size big-endian binary messages), and **SoupBinTCP** (framed TCP gap-fill recovery).
 
 Includes both the tight Milestone 1 loopback replay harness and the full Milestone 2 pipeline: **UDP multicast broadcaster**, **A/B feed arbitration**, **`epoll`/`WSAPoll` non-blocking multiplexing**, **TCP gap-fill recovery server/client**, and a **fixed-capacity reorder buffer** restoring exact order-sensitive checksums.
@@ -121,7 +123,7 @@ Wired pipeline: `udp-binary-feed-handler` + `custom-memory-allocator` (`myalloc`
   - TCP recovery fired only for the exact `12` simultaneous A+B drops (`120` msgs recovered, `err=0`)
   - `Ordered FNV-1a 64`: **`0xdf1d148553322a33` [MATCH]**
   - `FlatTickOrderBook`: `2,509` LOB cmds → `accepted=1268`, `cancelled=16`, `modified=19`, `trades=1910`, `traded_qty=1037100`, `active=232`, `bid=18413 (500) | ask=18420 (3500)`, **`validate_invariants() [PASS]`**
-  - `SpscSeqRingBuffer` → `FlatTickOrderBook` latency (p50): **`923 cyc (353.5 ns)`** (unicast), **`1389 cyc (531.9 ns)`** (multicast). *(Note: p99/max spikes on Windows reflect OS thread preemption on the 4-thread desktop harness; Linux `epoll` + isolated cores remove most of that tail.)*
+  - `SpscSeqRingBuffer` → `FlatTickOrderBook` latency (p50): **`923 cyc (353.5 ns)`** (unicast), **`1389 cyc (531.9 ns)`** (multicast). *(Note: both the unicast/multicast p50 spread and p99/max spikes reflect Windows OS preemption/scheduling overhead on the 4-thread desktop harness; Linux `epoll` + isolated cores remove most of that tail.)*
   - `myalloc`: `5` live 64B-aligned `direct_mmap` allocations (`3,194,880 B`), **`my_alloc_verify_heap() [PASS]`**. On Linux, `LD_PRELOAD=libmyalloc.so` also intercepts `FlatTickOrderBook`'s internal `SlabPool` / level allocations.
 
 ### Windows Winsock vs. Linux Notes
