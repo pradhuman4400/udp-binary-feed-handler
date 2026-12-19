@@ -1,9 +1,12 @@
+CC       ?= gcc
 CXX      ?= g++
 STD      ?= c++23
 OPT      ?= -O3
 ARCH     ?=
 WARN     := -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wstrict-aliasing=2 -Werror
+CFLAGS   := -std=c11 -O2 -Wall -Wextra -Werror -pthread -Ithird_party/custom-memory-allocator/include -Ithird_party/custom-memory-allocator/src
 CXXFLAGS := -std=$(STD) $(OPT) $(ARCH) $(WARN) -Iinclude -Isrc
+TP_INCS  := -isystem third_party/custom-memory-allocator/include -isystem third_party/Lock-free-ring-buffer/include -isystem third_party/limit-order-book-engine/include
 LDFLAGS  := -pthread
 
 ifeq ($(OS),Windows_NT)
@@ -18,19 +21,30 @@ else
     RMDIR   := rm -rf build
 endif
 
-BUILD        := build
-TEST_BIN     := $(BUILD)/test_feed$(EXE)
-REPLAY_BIN   := $(BUILD)/replay_driver$(EXE)
-PIPELINE_BIN := $(BUILD)/pipeline_demo$(EXE)
-BENCH_BIN    := $(BUILD)/bench_feed$(EXE)
+BUILD           := build
+TEST_BIN        := $(BUILD)/test_feed$(EXE)
+TEST_STACK_BIN  := $(BUILD)/test_full_stack$(EXE)
+REPLAY_BIN      := $(BUILD)/replay_driver$(EXE)
+PIPELINE_BIN    := $(BUILD)/pipeline_demo$(EXE)
+FULL_STACK_BIN  := $(BUILD)/full_stack_demo$(EXE)
+BENCH_BIN       := $(BUILD)/bench_feed$(EXE)
+MYALLOC_OBJS    := $(BUILD)/myalloc_os.o $(BUILD)/myalloc_core.o
 
-.PHONY: all test replay pipeline bench clean
+.PHONY: all test replay pipeline full-stack bench clean
 
-all: $(TEST_BIN) $(REPLAY_BIN) $(PIPELINE_BIN) $(BENCH_BIN)
+all: $(TEST_BIN) $(REPLAY_BIN) $(PIPELINE_BIN) $(BENCH_BIN) $(TEST_STACK_BIN) $(FULL_STACK_BIN)
 
 $(BUILD)/socket.o: src/socket.cpp include/feed/socket.hpp
 	$(MKDIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD)/myalloc_os.o: third_party/custom-memory-allocator/src/os_platform.c
+	$(MKDIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/myalloc_core.o: third_party/custom-memory-allocator/src/allocator.c
+	$(MKDIR)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(TEST_BIN): tests/test_feed.cpp $(BUILD)/socket.o include/feed/*.hpp
 	$(MKDIR)
@@ -48,14 +62,26 @@ $(BENCH_BIN): src/bench_feed.cpp src/tick_generator.hpp $(BUILD)/socket.o includ
 	$(MKDIR)
 	$(CXX) $(CXXFLAGS) src/bench_feed.cpp $(BUILD)/socket.o -o $@ $(LDFLAGS) $(LIBS)
 
-test: $(TEST_BIN)
+$(TEST_STACK_BIN): tests/test_full_stack.cpp $(BUILD)/socket.o $(MYALLOC_OBJS) include/feed/*.hpp
+	$(MKDIR)
+	$(CXX) $(CXXFLAGS) $(TP_INCS) tests/test_full_stack.cpp $(BUILD)/socket.o $(MYALLOC_OBJS) -o $@ $(LDFLAGS) $(LIBS)
+
+$(FULL_STACK_BIN): src/full_stack_demo.cpp src/tick_generator.hpp $(BUILD)/socket.o $(MYALLOC_OBJS) include/feed/*.hpp
+	$(MKDIR)
+	$(CXX) $(CXXFLAGS) $(TP_INCS) src/full_stack_demo.cpp $(BUILD)/socket.o $(MYALLOC_OBJS) -o $@ $(LDFLAGS) $(LIBS)
+
+test: $(TEST_BIN) $(TEST_STACK_BIN)
 	./$(TEST_BIN)
+	./$(TEST_STACK_BIN)
 
 replay: $(REPLAY_BIN)
 	./$(REPLAY_BIN) --messages 50000 --msgs-per-packet 10
 
 pipeline: $(PIPELINE_BIN)
 	./$(PIPELINE_BIN) --ab --drop-a 100 --drop-b 200 --reorder-every 50 --dup-every 75
+
+full-stack: $(FULL_STACK_BIN)
+	./$(FULL_STACK_BIN) --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
 
 bench: $(BENCH_BIN)
 	./$(BENCH_BIN)

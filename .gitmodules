@@ -1,0 +1,9 @@
+[submodule "third_party/limit-order-book-engine"]
+	path = third_party/limit-order-book-engine
+	url = https://github.com/pradhuman4400/limit-order-book-engine.git
+[submodule "third_party/Lock-free-ring-buffer"]
+	path = third_party/Lock-free-ring-buffer
+	url = https://github.com/pradhuman4400/Lock-free-ring-buffer.git
+[submodule "third_party/custom-memory-allocator"]
+	path = third_party/custom-memory-allocator
+	url = https://github.com/pradhuman4400/custom-memory-allocator.git

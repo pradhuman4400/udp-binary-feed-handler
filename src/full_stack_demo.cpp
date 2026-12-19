@@ -1,0 +1,613 @@
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "feed/ab_arbitrator.hpp"
+#include "feed/checksum.hpp"
+#include "feed/lob_adapter.hpp"
+#include "feed/myalloc_memory.hpp"
+#include "feed/protocol.hpp"
+#include "feed/recovery_client.hpp"
+#include "feed/recovery_server.hpp"
+#include "feed/reorder_buffer.hpp"
+#include "feed/socket.hpp"
+#include "lob/flat_tick_book.hpp"
+#include "platform.hpp"
+#include "spsc_seq_ring_buffer.hpp"
+#include "tick_generator.hpp"
+
+namespace {
+
+struct Config {
+    uint64_t messages = 50000;
+    uint16_t msgs_per_packet = 10;
+    uint64_t seed = 0xC0FFEE42ULL;
+    uint16_t target_locate = 1;  // 1 = AAPL, 0 = all symbols
+    bool multicast = false;
+    std::string group_a = "239.255.10.1";
+    std::string group_b = "239.255.10.2";
+    std::string mcast_iface = "127.0.0.1";
+    uint16_t port_a = 0;
+    uint16_t port_b = 0;
+    bool ab = true;
+    uint64_t recovery_grace_ms = 2;
+    uint64_t drop_a = 200;
+    uint64_t drop_b = 400;
+    uint64_t dup_every = 100;
+    uint64_t reorder_every = 80;
+    uint64_t heartbeat_every = 500;
+    std::string session = "ITCHSTACK1";
+};
+
+bool parse_u64(const char* s, uint64_t& out) noexcept {
+    if (!s || *s == '\0') return false;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s, &end, 0);
+    if (end == s || *end != '\0') return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
+void print_usage(const char* prog) {
+    std::printf(
+        "Usage: %s [options]\n"
+        "  --messages N           Total ITCH messages to replay (default: 50000)\n"
+        "  --msgs-per-packet K    Max messages per UDP packet (default: 10)\n"
+        "  --locate L             Target stock_locate for book (1=AAPL, 0=all; default: 1)\n"
+        "  --multicast            Use UDP multicast (TTL=1, loop=1)\n"
+        "  --no-ab                Single feed leg only\n"
+        "  --drop-a D             Drop every D-th packet on Feed A (default: 200)\n"
+        "  --drop-b D             Drop every D-th packet on Feed B (default: 400)\n"
+        "  --dup-every U          Duplicate every U-th packet (default: 100)\n"
+        "  --reorder-every R      Swap every R-th adjacent packet pair (default: 80)\n"
+        "  --recovery-grace-ms G  A/B grace delay before TCP request (default: 2)\n",
+        prog);
+}
+
+bool parse_args(int argc, char** argv, Config& cfg) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto need = [&](const char* name) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %s\n", name);
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (arg == "--help" || arg == "-h") {
+            print_usage(argv[0]);
+            std::exit(0);
+        } else if (arg == "--messages") {
+            const char* v = need("--messages");
+            if (!v || !parse_u64(v, cfg.messages) || cfg.messages == 0) return false;
+        } else if (arg == "--msgs-per-packet") {
+            const char* v = need("--msgs-per-packet");
+            uint64_t tmp = 0;
+            if (!v || !parse_u64(v, tmp) || tmp == 0 || tmp > 90) return false;
+            cfg.msgs_per_packet = static_cast<uint16_t>(tmp);
+        } else if (arg == "--locate") {
+            const char* v = need("--locate");
+            uint64_t tmp = 0;
+            if (!v || !parse_u64(v, tmp) || tmp > 65535) return false;
+            cfg.target_locate = static_cast<uint16_t>(tmp);
+        } else if (arg == "--multicast") {
+            cfg.multicast = true;
+        } else if (arg == "--no-ab") {
+            cfg.ab = false;
+        } else if (arg == "--drop-a") {
+            const char* v = need("--drop-a");
+            if (!v || !parse_u64(v, cfg.drop_a)) return false;
+        } else if (arg == "--drop-b") {
+            const char* v = need("--drop-b");
+            if (!v || !parse_u64(v, cfg.drop_b)) return false;
+        } else if (arg == "--dup-every") {
+            const char* v = need("--dup-every");
+            if (!v || !parse_u64(v, cfg.dup_every)) return false;
+        } else if (arg == "--reorder-every") {
+            const char* v = need("--reorder-every");
+            if (!v || !parse_u64(v, cfg.reorder_every)) return false;
+        } else if (arg == "--recovery-grace-ms") {
+            const char* v = need("--recovery-grace-ms");
+            if (!v || !parse_u64(v, cfg.recovery_grace_ms)) return false;
+        } else {
+            std::fprintf(stderr, "Unknown option: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            return false;
+        }
+    }
+    if (cfg.multicast) {
+        if (cfg.port_a == 0) cfg.port_a = 32001;
+        if (cfg.port_b == 0) cfg.port_b = 32002;
+    }
+    return true;
+}
+
+struct StoredPacket {
+    std::array<std::byte, feed::wire::kMaxMtuPayload> bytes{};
+    std::size_t len{0};
+};
+
+struct TxSummary {
+    uint64_t data_packets{0};
+    uint64_t msgs_built{0};
+    uint64_t ref_stream_checksum{0};
+    uint64_t sent_a{0};
+    uint64_t sent_b{0};
+    uint64_t drop_a{0};
+    uint64_t drop_b{0};
+    uint64_t send_errors{0};
+};
+
+enum PollTag : uint64_t {
+    kTagFeedA = 1,
+    kTagFeedB = 2,
+    kTagTcp   = 3,
+};
+
+constexpr std::size_t kRingCapacity = 16384;
+constexpr std::size_t kReorderWindow = 32768;
+constexpr std::size_t kBookTicks = 65536;
+constexpr lob::Price  kBookBasePrice = 0;  // Covers $0.00..$655.35 in cents.
+constexpr uint64_t    kShutdownSeq = std::numeric_limits<uint64_t>::max();
+
+using OrderRing = lfq::SpscSeqRingBuffer<lob::WireOrderMsg, kRingCapacity>;
+using OrderBook = lob::FlatTickOrderBook<kBookTicks>;
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Config cfg;
+    if (!parse_args(argc, argv, cfg)) {
+        print_usage(argv[0]);
+        return 2;
+    }
+
+    feed::net::SocketRuntime runtime;
+    if (!runtime.ok()) {
+        std::fprintf(stderr, "SocketRuntime init failed (%d)\n", runtime.error_code());
+        return 1;
+    }
+
+    const double tsc_ghz = lfq::calibrate_tsc_ghz(40);
+    const auto cores = lfq::select_distinct_physical_cores(2);
+    const int feed_core = cores[0];
+    const int engine_core = cores[1];
+    const auto session = feed::wire::make_session(cfg.session);
+
+    // Allocate core pipeline objects through custom-memory-allocator (myalloc).
+    auto reorder = feed::mem::make_myalloc_unique<feed::ReorderBuffer<kReorderWindow>>(1);
+    auto ring = feed::mem::make_myalloc_unique<OrderRing>();
+    auto book = feed::mem::make_myalloc_unique<OrderBook>(kBookBasePrice, 262144);
+    auto adapter = feed::mem::make_myalloc_unique<feed::integration::ItchToLobAdapter>(
+        static_cast<std::size_t>(cfg.messages + 16), cfg.target_locate, 100u, kBookBasePrice);
+    book->prefault();
+
+    feed::recovery::ReplayStore replay_store(static_cast<std::size_t>(cfg.messages));
+    feed::recovery::TcpRecoveryServer tcp_server(replay_store, session);
+    if (!tcp_server.start("127.0.0.1", 0)) {
+        std::fprintf(stderr, "Failed to start TCP recovery server\n");
+        return 1;
+    }
+
+    constexpr int kSockBuf = 8 * 1024 * 1024;
+    feed::net::UdpSocket rx_a;
+    feed::net::UdpSocket rx_b;
+    const std::string_view bind_ip = cfg.multicast ? "0.0.0.0" : "127.0.0.1";
+    if (!rx_a.open_receiver(bind_ip, cfg.port_a, true, true, kSockBuf)) {
+        std::fprintf(stderr, "Failed to bind Feed A (%d)\n", rx_a.last_error());
+        return 1;
+    }
+    if (cfg.multicast && !rx_a.join_multicast(cfg.group_a, cfg.mcast_iface)) {
+        std::fprintf(stderr, "Feed A multicast join failed (%d)\n", rx_a.last_error());
+        return 1;
+    }
+    if (cfg.ab) {
+        if (!rx_b.open_receiver(bind_ip, cfg.port_b, true, true, kSockBuf)) {
+            std::fprintf(stderr, "Failed to bind Feed B (%d)\n", rx_b.last_error());
+            return 1;
+        }
+        if (cfg.multicast && !rx_b.join_multicast(cfg.group_b, cfg.mcast_iface)) {
+            std::fprintf(stderr, "Feed B multicast join failed (%d)\n", rx_b.last_error());
+            return 1;
+        }
+    }
+
+    auto setup_tx = [&](feed::net::UdpSocket& s, std::string_view dest, uint16_t port) -> bool {
+        if (!s.open_sender(false, kSockBuf)) return false;
+        if (cfg.multicast &&
+            (!s.set_multicast_iface(cfg.mcast_iface) ||
+             !s.set_multicast_ttl(1) ||
+             !s.set_multicast_loop(true))) {
+            return false;
+        }
+        return s.connect_peer(dest, port);
+    };
+
+    feed::net::UdpSocket tx_a;
+    feed::net::UdpSocket tx_b;
+    const std::string_view dest_a = cfg.multicast ? std::string_view(cfg.group_a) : "127.0.0.1";
+    const std::string_view dest_b = cfg.multicast ? std::string_view(cfg.group_b) : "127.0.0.1";
+    const uint16_t port_a = cfg.multicast ? cfg.port_a : rx_a.bound_port();
+    const uint16_t port_b = cfg.multicast ? cfg.port_b : rx_b.bound_port();
+    if (!setup_tx(tx_a, dest_a, port_a) || (cfg.ab && !setup_tx(tx_b, dest_b, port_b))) {
+        std::fprintf(stderr, "Failed to open sender sockets\n");
+        return 1;
+    }
+
+    feed::net::Poller poller;
+    if (!poller.valid() || !poller.add(rx_a.raw_handle(), feed::net::kPollReadable, kTagFeedA)) {
+        std::fprintf(stderr, "Failed to add Feed A to Poller\n");
+        return 1;
+    }
+    if (cfg.ab && !poller.add(rx_b.raw_handle(), feed::net::kPollReadable, kTagFeedB)) {
+        std::fprintf(stderr, "Failed to add Feed B to Poller\n");
+        return 1;
+    }
+
+    feed::recovery::TcpRecoveryClient tcp_client(session);
+    if (!tcp_client.connect("127.0.0.1", tcp_server.bound_port())) {
+        std::fprintf(stderr, "Failed to connect TCP recovery client\n");
+        return 1;
+    }
+    uint32_t tcp_reg_events = tcp_client.desired_poll_events();
+    if (!poller.add(tcp_client.raw_handle(), tcp_reg_events, kTagTcp)) {
+        std::fprintf(stderr, "Failed to add TCP socket to Poller\n");
+        return 1;
+    }
+
+    // Matching-engine thread pinned to distinct physical core.
+    lob::CountingSink exec_sink;
+    uint64_t lob_cmds_processed = 0;
+    bool engine_pinned = false;
+    std::vector<uint64_t> handoff_cycles;
+    handoff_cycles.reserve(static_cast<std::size_t>(cfg.messages + 1024));
+
+    std::thread engine_thread([&]() {
+        engine_pinned = lfq::pin_current_thread(engine_core);
+        lob::WireOrderMsg msg{};
+        while (true) {
+            ring->pop_spin(msg);
+            if (msg.seq == kShutdownSeq) [[unlikely]] {
+                break;
+            }
+            book->process(msg.cmd, exec_sink);
+            const uint64_t done_tsc = lfq::rdtsc_end();
+            if (done_tsc >= msg.enqueue_tsc) {
+                handoff_cycles.push_back(done_tsc - msg.enqueue_tsc);
+            }
+            ++lob_cmds_processed;
+        }
+    });
+
+    // TCP recovery server thread.
+    std::atomic<bool> stop_server{false};
+    std::thread server_thread([&]() {
+        while (!stop_server.load(std::memory_order_acquire)) {
+            tcp_server.poll_once(2);
+        }
+    });
+
+    // Publisher / multicast broadcaster thread.
+    TxSummary tx_sum;
+    std::atomic<bool> tx_done{false};
+    const auto wall_start = std::chrono::steady_clock::now();
+
+    std::thread pub_thread([&]() {
+        feed::sim::TickGenerator gen(cfg.messages, cfg.seed);
+        feed::wire::PacketBuilder builder(session);
+        feed::Fnv1a64 ref_stream;
+        uint64_t next_seq = 1;
+        StoredPacket delayed{};
+        bool has_delayed = false;
+
+        auto emit_pkt = [&](const StoredPacket& pkt, uint64_t pkt_idx) {
+            if (cfg.drop_a > 0 && (pkt_idx % cfg.drop_a) == 0) {
+                ++tx_sum.drop_a;
+            } else if (tx_a.send(pkt.bytes.data(), pkt.len).status == feed::net::IoStatus::Ok) {
+                ++tx_sum.sent_a;
+                if (cfg.dup_every > 0 && (pkt_idx % cfg.dup_every) == 0) {
+                    (void)tx_a.send(pkt.bytes.data(), pkt.len);
+                    ++tx_sum.sent_a;
+                }
+            } else {
+                ++tx_sum.send_errors;
+            }
+            if (cfg.ab) {
+                if (cfg.drop_b > 0 && (pkt_idx % cfg.drop_b) == 0) {
+                    ++tx_sum.drop_b;
+                } else if (tx_b.send(pkt.bytes.data(), pkt.len).status == feed::net::IoStatus::Ok) {
+                    ++tx_sum.sent_b;
+                    if (cfg.dup_every > 0 && (pkt_idx % cfg.dup_every) == 0) {
+                        (void)tx_b.send(pkt.bytes.data(), pkt.len);
+                        ++tx_sum.sent_b;
+                    }
+                } else {
+                    ++tx_sum.send_errors;
+                }
+            }
+        };
+
+        while (gen.has_next()) {
+            builder.reset(next_seq);
+            uint16_t packed = 0;
+            while (packed < cfg.msgs_per_packet && gen.has_next()) {
+                const feed::OrderCommand cmd = gen.next();
+                if (!builder.can_append(cmd.kind) || !builder.append(cmd)) {
+                    break;
+                }
+                (void)replay_store.record_command(cmd);
+                ref_stream.update_command(cmd);
+                ++packed;
+                ++next_seq;
+                ++tx_sum.msgs_built;
+            }
+            const std::size_t len = builder.finalize();
+            ++tx_sum.data_packets;
+
+            StoredPacket cur{};
+            std::memcpy(cur.bytes.data(), builder.data(), len);
+            cur.len = len;
+
+            if (cfg.reorder_every > 0 && has_delayed) {
+                emit_pkt(cur, tx_sum.data_packets);
+                emit_pkt(delayed, tx_sum.data_packets - 1);
+                has_delayed = false;
+            } else if (cfg.reorder_every > 0 &&
+                       (tx_sum.data_packets % cfg.reorder_every) == 0 &&
+                       gen.has_next()) {
+                delayed = cur;
+                has_delayed = true;
+            } else {
+                emit_pkt(cur, tx_sum.data_packets);
+            }
+
+            if (cfg.heartbeat_every > 0 &&
+                (tx_sum.data_packets % cfg.heartbeat_every) == 0 &&
+                !has_delayed) {
+                const std::size_t hb_len = builder.finalize_heartbeat(next_seq);
+                (void)tx_a.send(builder.data(), hb_len);
+                if (cfg.ab) (void)tx_b.send(builder.data(), hb_len);
+            }
+        }
+        if (has_delayed) {
+            emit_pkt(delayed, tx_sum.data_packets);
+        }
+        const std::size_t eos_len = builder.finalize_end_of_session(next_seq);
+        for (int i = 0; i < 3; ++i) {
+            (void)tx_a.send(builder.data(), eos_len);
+            if (cfg.ab) (void)tx_b.send(builder.data(), eos_len);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        tx_sum.ref_stream_checksum = ref_stream.value();
+        tx_done.store(true, std::memory_order_release);
+    });
+
+    // Feed-handler loop pinned to its own distinct physical core.
+    const bool feed_pinned = lfq::pin_current_thread(feed_core);
+    feed::AbArbitrator arb(1);
+    feed::Fnv1a64 ordered_stream;
+    uint64_t ordered_count = 0;
+    uint64_t lob_cmds_pushed = 0;
+    std::array<std::byte, 2048> rx_buf{};
+    std::array<feed::net::ReadyEvent, 4> ready{};
+
+    auto push_to_book = [&](const lob::OrderCommand& lcmd) noexcept {
+        lob::WireOrderMsg wire_msg{};
+        wire_msg.cmd = lcmd;
+        wire_msg.seq = lob_cmds_pushed + 1;
+        wire_msg.enqueue_tsc = lfq::rdtsc_start();
+        ring->push_spin(wire_msg);
+        ++lob_cmds_pushed;
+    };
+
+    auto emit_ordered = [&](const feed::OrderCommand& cmd) noexcept {
+        ordered_stream.update_command(cmd);
+        ++ordered_count;
+        adapter->translate(cmd, push_to_book);
+    };
+
+    auto submit_cmd = [&](const feed::OrderCommand& cmd) noexcept {
+        (void)reorder->submit(cmd, emit_ordered);
+    };
+
+    auto first_gap_seen = std::chrono::steady_clock::now();
+    bool gap_timer_armed = false;
+
+    auto sync_tcp = [&]() {
+        if (tcp_client.raw_handle() == feed::net::kInvalidSocketHandle) return;
+        const uint32_t want = tcp_client.desired_poll_events();
+        if (want == 0 && tcp_reg_events != 0) {
+            (void)poller.remove(tcp_client.raw_handle());
+            tcp_reg_events = 0;
+        } else if (want != tcp_reg_events) {
+            (void)poller.modify(tcp_client.raw_handle(), want, kTagTcp);
+            tcp_reg_events = want;
+        }
+    };
+
+    auto schedule_recovery = [&]() {
+        const auto pending = arb.tracker().pending_gaps();
+        if (pending.empty()) {
+            gap_timer_armed = false;
+            tcp_client.prune_unsent(pending);
+            sync_tcp();
+            return;
+        }
+        if (cfg.recovery_grace_ms > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!gap_timer_armed) {
+                first_gap_seen = now;
+                gap_timer_armed = true;
+                return;
+            }
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - first_gap_seen)
+                    .count() < static_cast<int64_t>(cfg.recovery_grace_ms)) {
+                return;
+            }
+        }
+        tcp_client.prune_unsent(pending);
+        for (const auto& g : pending) {
+            (void)tcp_client.enqueue_gap(g);
+        }
+        tcp_client.flush_pending_requests();
+        sync_tcp();
+    };
+
+    auto drain_udp = [&](const feed::net::UdpSocket& sock, feed::FeedLeg leg) {
+        while (true) {
+            const auto io = sock.recv(rx_buf.data(), rx_buf.size());
+            if (io.status != feed::net::IoStatus::Ok) break;
+            (void)arb.process(leg, rx_buf.data(), io.bytes, submit_cmd);
+        }
+    };
+
+    auto idle_since = std::chrono::steady_clock::now();
+    bool idle_armed = false;
+    const auto hard_deadline = wall_start + std::chrono::seconds(5);
+
+    while (std::chrono::steady_clock::now() < hard_deadline) {
+        const int n = poller.wait(ready, 1);
+        for (int i = 0; i < n; ++i) {
+            const auto& ev = ready[static_cast<std::size_t>(i)];
+            if (ev.tag == kTagFeedA) {
+                drain_udp(rx_a, feed::FeedLeg::A);
+                idle_armed = false;
+            } else if (ev.tag == kTagFeedB) {
+                drain_udp(rx_b, feed::FeedLeg::B);
+                idle_armed = false;
+            } else if (ev.tag == kTagTcp) {
+                tcp_client.poll_step(
+                    ev.events,
+                    [&](uint64_t seq, const std::byte* msg, std::size_t len) noexcept {
+                        (void)arb.handler().process_recovered_message(seq, msg, len, submit_cmd);
+                    });
+                idle_armed = false;
+            }
+        }
+        schedule_recovery();
+
+        if (tx_done.load(std::memory_order_acquire)) {
+            if (ordered_count == tx_sum.msgs_built &&
+                !arb.tracker().has_gaps() &&
+                reorder->empty() &&
+                !tcp_client.busy()) {
+                break;
+            }
+            if (!idle_armed) {
+                idle_since = std::chrono::steady_clock::now();
+                idle_armed = true;
+            } else if (std::chrono::steady_clock::now() - idle_since >
+                       std::chrono::milliseconds(500)) {
+                break;
+            }
+        }
+    }
+
+    // Signal pinned matching-engine thread to drain and exit.
+    lob::WireOrderMsg stop_msg{};
+    stop_msg.seq = kShutdownSeq;
+    ring->push_spin(stop_msg);
+
+    pub_thread.join();
+    engine_thread.join();
+    stop_server.store(true, std::memory_order_release);
+    server_thread.join();
+
+    const auto wall_end = std::chrono::steady_clock::now();
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
+
+    const auto inv = book->validate_invariants();
+    const auto tob = book->top_of_book();
+    const auto myalloc_stats = feed::mem::query_myalloc_stats();
+    const int myalloc_verify = my_alloc_verify_heap();
+
+    const bool stream_match = (ordered_stream.value() == tx_sum.ref_stream_checksum);
+    const bool ok = stream_match &&
+                    (ordered_count == tx_sum.msgs_built) &&
+                    (lob_cmds_processed == lob_cmds_pushed) &&
+                    !arb.tracker().has_gaps() &&
+                    reorder->empty() &&
+                    inv.ok &&
+                    (myalloc_verify == 0);
+
+    std::sort(handoff_cycles.begin(), handoff_cycles.end());
+    auto pct = [&](double q) -> uint64_t {
+        if (handoff_cycles.empty()) return 0;
+        const std::size_t idx =
+            static_cast<std::size_t>(q * static_cast<double>(handoff_cycles.size() - 1));
+        return handoff_cycles[idx];
+    };
+
+    const auto& la = arb.stats(feed::FeedLeg::A);
+    const auto& lb = arb.stats(feed::FeedLeg::B);
+    const auto& cs = tcp_client.stats();
+    const auto& as = adapter->stats();
+
+    std::printf("=== End-to-End 4-Repo Trading Pipeline Report ===\n");
+    std::printf("Stack             : myalloc + SpscSeqRingBuffer + FlatTickOrderBook + FeedHandler\n");
+    std::printf("Transport         : %s | Poller=%s | A/B=%s | locate=%u\n",
+                cfg.multicast ? "UDP Multicast" : "UDP Loopback Unicast",
+                feed::net::Poller::backend_name(), cfg.ab ? "ON" : "OFF", cfg.target_locate);
+    std::printf("Core Pinning      : feed_core=%d (%s) | engine_core=%d (%s) | TSC=%.3f GHz\n",
+                feed_core, feed_pinned ? "pinned" : "unpinned",
+                engine_core, engine_pinned ? "pinned" : "unpinned", tsc_ghz);
+    std::printf("Elapsed           : %.3f ms (%" PRIu64 " ITCH msgs, %" PRIu64 " LOB cmds)\n",
+                elapsed_ms, ordered_count, lob_cmds_processed);
+    std::printf("Arbitration       : A(wins=%" PRIu64 " dup=%" PRIu64 " fill=%" PRIu64 ")",
+                la.wins, la.duplicates, la.gap_fills);
+    if (cfg.ab) {
+        std::printf(" | B(wins=%" PRIu64 " dup=%" PRIu64 " fill=%" PRIu64 ")",
+                    lb.wins, lb.duplicates, lb.gap_fills);
+    }
+    std::printf(" | TCP(req=%" PRIu64 " recov=%" PRIu64 " err=%" PRIu64 ")\n",
+                cs.requests_sent, cs.messages_recovered, cs.replays_errored);
+    std::printf("Ordered FNV-1a 64 : ref=0x%016" PRIx64 " rx=0x%016" PRIx64 " [%s]\n",
+                tx_sum.ref_stream_checksum, ordered_stream.value(),
+                stream_match ? "MATCH" : "MISMATCH");
+    std::printf("Adapter           : adds=%" PRIu64 " cancels=%" PRIu64 " mods=%" PRIu64
+                " replaces=%" PRIu64 " execs=%" PRIu64 " prints=%" PRIu64
+                " filtered=%" PRIu64 " untracked=%" PRIu64 "\n",
+                as.adds_emitted, as.cancels_emitted, as.modifies_emitted,
+                as.replaces_emitted, as.executes_emitted, as.trade_prints,
+                as.itch_filtered_out, as.untracked_refs);
+    std::printf("FlatTickOrderBook : accepted=%" PRIu64 " cancelled=%" PRIu64
+                " modified=%" PRIu64 " trades=%" PRIu64 " traded_qty=%" PRIu64
+                " rejected=%" PRIu64 " active=%zu | invariants=[%s]\n",
+                exec_sink.accepted, exec_sink.cancelled, exec_sink.modified,
+                exec_sink.trades, exec_sink.traded_qty, exec_sink.rejected,
+                book->active_orders(), inv.ok ? "PASS" : "FAIL");
+    if (!inv.ok) {
+        std::printf("  Invariant err   : %s\n", inv.message.c_str());
+    }
+    std::printf("Top of Book       : bid=%s%" PRId64 " (%" PRIu64 ") | ask=%s%" PRId64 " (%" PRIu64 ")\n",
+                tob.has_bid ? "" : "none(", tob.has_bid ? tob.best_bid : 0, tob.bid_qty,
+                tob.has_ask ? "" : "none(", tob.has_ask ? tob.best_ask : 0, tob.ask_qty);
+    std::printf("Ring+Book Latency : p50=%" PRIu64 " cyc (%.1f ns) | p99=%" PRIu64
+                " cyc (%.1f ns) | p99.9=%" PRIu64 " cyc (%.1f ns) | max=%" PRIu64 " cyc (%.1f ns)\n",
+                pct(0.50), static_cast<double>(pct(0.50)) / tsc_ghz,
+                pct(0.99), static_cast<double>(pct(0.99)) / tsc_ghz,
+                pct(0.999), static_cast<double>(pct(0.999)) / tsc_ghz,
+                handoff_cycles.empty() ? 0ULL : handoff_cycles.back(),
+                handoff_cycles.empty() ? 0.0 : static_cast<double>(handoff_cycles.back()) / tsc_ghz);
+    std::printf("myalloc Telemetry : allocs=%" PRIu64 " frees=%" PRIu64
+                " direct_mmap=%" PRIu64 " os_mapped=%" PRIu64 " B peak=%" PRIu64
+                " B | verify_heap=[%s]\n",
+                myalloc_stats.total_alloc_calls, myalloc_stats.total_free_calls,
+                myalloc_stats.direct_mmap_allocs, myalloc_stats.os_mapped_bytes,
+                myalloc_stats.peak_os_mapped_bytes, myalloc_verify == 0 ? "PASS" : "FAIL");
+    std::printf("Result            : %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
