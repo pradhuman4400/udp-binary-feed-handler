@@ -44,7 +44,7 @@ int g_tests = 0;
 
 void test_myalloc_wrapper() {
     {
-        auto p = feed::mem::make_myalloc_unique<feed::ReorderBuffer<256>>(1);
+        auto p = feed::mem::make_myalloc_unique<feed::ReorderBuffer<256>>(uint64_t{1});
         CHECK(p != nullptr);
         CHECK((reinterpret_cast<std::uintptr_t>(p.get()) % 64) == 0);
         feed::mem::MyAllocBuffer<uint64_t> buf(1024);
@@ -141,8 +141,8 @@ void test_full_stack_recovery_to_book() {
 
     const auto session = feed::wire::make_session("STACKTEST1");
     auto ring = feed::mem::make_myalloc_unique<lfq::SpscSeqRingBuffer<lob::WireOrderMsg, 1024>>();
-    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536>>(0, 4096);
-    auto reorder = feed::mem::make_myalloc_unique<feed::ReorderBuffer<256>>(1);
+    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536>>(lob::Price{0}, std::size_t{4096});
+    auto reorder = feed::mem::make_myalloc_unique<feed::ReorderBuffer<256>>(uint64_t{1});
     feed::integration::ItchToLobAdapter adapter(128, 1, 100, 0);
 
     // Build 4 ITCH messages: Buy 500@100.00, Sell 200@100.00 (crosses -> 200 trade!),
@@ -282,7 +282,7 @@ void test_consistent_exchange_l3_parity() {
     feed::sim::ConsistentTickGenerator gen(
         kMsgs, feed::sim::ConsistentMode::ExchangeL3, 0x1337C0DEULL, 1, "AAPL");
     feed::integration::ItchToLobAdapter adapter(kMsgs * 2 + 64, 1, 100, 0);
-    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536>>(0, 65536);
+    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536>>(lob::Price{0}, std::size_t{65536});
     lob::CountingSink sink;
 
     while (gen.has_next()) {
@@ -307,7 +307,7 @@ void test_consistent_crossing_match_parity() {
     feed::sim::ConsistentTickGenerator gen(
         kMsgs, feed::sim::ConsistentMode::CrossingMatch, 0xABCD9876ULL, 1, "AAPL");
     feed::integration::ItchToLobAdapter adapter(kMsgs * 2 + 64, 1, 100, 0);
-    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536>>(0, 65536);
+    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536>>(lob::Price{0}, std::size_t{65536});
     lob::CountingSink sink;
 
     while (gen.has_next()) {

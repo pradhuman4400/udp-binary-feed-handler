@@ -319,9 +319,9 @@ int main(int argc, char** argv) {
     const auto session = feed::wire::make_session(cfg.session);
 
     // Allocate core pipeline objects through custom-memory-allocator (myalloc).
-    auto reorder = feed::mem::make_myalloc_unique<feed::ReorderBuffer<kReorderWindow>>(1);
+    auto reorder = feed::mem::make_myalloc_unique<feed::ReorderBuffer<kReorderWindow>>(uint64_t{1});
     auto ring = feed::mem::make_myalloc_unique<OrderRing>();
-    auto book = feed::mem::make_myalloc_unique<OrderBook>(kBookBasePrice, 262144);
+    auto book = feed::mem::make_myalloc_unique<OrderBook>(kBookBasePrice, std::size_t{262144});
     auto adapter = feed::mem::make_myalloc_unique<feed::integration::ItchToLobAdapter>(
         static_cast<std::size_t>(cfg.messages * 2 + 64),
         cfg.target_locate, 100u, kBookBasePrice);
