@@ -24,6 +24,7 @@
 #include "feed/recovery_server.hpp"
 #include "feed/reorder_buffer.hpp"
 #include "feed/socket.hpp"
+#include "hdr_histogram.hpp"
 #include "lob/flat_tick_book.hpp"
 #include "platform.hpp"
 #include "spsc_seq_ring_buffer.hpp"
@@ -215,7 +216,8 @@ constexpr uint64_t kShutdownSeq = std::numeric_limits<uint64_t>::max();
 constexpr uint64_t kRecoveredFlagBit = uint64_t{1} << 63;
 
 using OrderRing = lfq::SpscSeqRingBuffer<lob::WireOrderMsg, kRingCapacity>;
-using OrderBook = lob::FlatTickOrderBook<kBookTicks>;
+using OrderBook = lob::FlatTickOrderBook<kBookTicks, lob::SwissOrderMap>;
+using LatencyHist = lfq::HdrHistogram<6, 36>;  // ~18.5 KiB L1D-resident, <=1.56% rel err
 
 struct ParityResult {
     bool ok{true};
@@ -260,41 +262,21 @@ ParityResult compare_snapshots(const feed::sim::RefBookSnapshot& ref,
     return {true, {}};
 }
 
-struct LatencySummary {
-    std::size_t count{0};
-    uint64_t p50{0};
-    uint64_t p99{0};
-    uint64_t p999{0};
-    uint64_t max{0};
-};
-
-LatencySummary summarize_cycles(std::vector<uint64_t>& samples) {
-    LatencySummary s{};
-    s.count = samples.size();
-    if (samples.empty()) return s;
-    std::sort(samples.begin(), samples.end());
-    auto at = [&](double q) -> uint64_t {
-        return samples[static_cast<std::size_t>(q * static_cast<double>(samples.size() - 1))];
-    };
-    s.p50 = at(0.50);
-    s.p99 = at(0.99);
-    s.p999 = at(0.999);
-    s.max = samples.back();
-    return s;
-}
-
-void print_latency_row(const char* label, const LatencySummary& s, double ghz) {
-    if (s.count == 0) {
+void print_latency_row(const char* label, const LatencyHist& h, double ghz) {
+    if (h.count() == 0) {
         std::printf("%-24s: (0 samples)\n", label);
         return;
     }
-    std::printf("%-24s: n=%zu | p50=%" PRIu64 " cyc (%.1f ns) | p99=%" PRIu64
+    const uint64_t p50 = h.percentile(0.50);
+    const uint64_t p99 = h.percentile(0.99);
+    const uint64_t p999 = h.percentile(0.999);
+    std::printf("%-24s: n=%" PRIu64 " | mean=%.1f ns | p50=%" PRIu64 " cyc (%.1f ns) | p99=%" PRIu64
                 " cyc (%.1f ns) | p99.9=%" PRIu64 " cyc (%.1f ns) | max=%" PRIu64 " cyc (%.1f ns)\n",
-                label, s.count,
-                s.p50, static_cast<double>(s.p50) / ghz,
-                s.p99, static_cast<double>(s.p99) / ghz,
-                s.p999, static_cast<double>(s.p999) / ghz,
-                s.max, static_cast<double>(s.max) / ghz);
+                label, h.count(), h.mean() / ghz,
+                p50, static_cast<double>(p50) / ghz,
+                p99, static_cast<double>(p99) / ghz,
+                p999, static_cast<double>(p999) / ghz,
+                h.max(), static_cast<double>(h.max()) / ghz);
 }
 
 }  // namespace
@@ -412,26 +394,30 @@ int main(int argc, char** argv) {
     lob::CountingSink exec_sink;
     uint64_t lob_cmds_processed = 0;
     bool engine_pinned = false;
-    std::vector<uint64_t> steady_wire_to_book_cycles;
-    std::vector<uint64_t> recovered_ring_to_book_cycles;
-    steady_wire_to_book_cycles.reserve(static_cast<std::size_t>(cfg.messages * 2 + 1024));
-    recovered_ring_to_book_cycles.reserve(static_cast<std::size_t>(cfg.messages * 2 + 1024));
+    LatencyHist steady_wire_to_book_hist;
+    LatencyHist recovered_ring_to_book_hist;
 
     std::thread engine_thread([&]() {
         engine_pinned = lfq::pin_current_thread(engine_core);
-        lob::WireOrderMsg msg{};
         while (true) {
-            ring->pop_spin(msg);
-            if (msg.seq == kShutdownSeq) [[unlikely]] {
+            const lob::WireOrderMsg* slot = nullptr;
+            while ((slot = ring->try_peek()) == nullptr) {
+                lfq::cpu_relax();
+            }
+            if (slot->seq == kShutdownSeq) [[unlikely]] {
+                ring->consume();
                 break;
             }
-            book->process(msg.cmd, exec_sink);
+            const uint64_t seq = slot->seq;
+            const uint64_t enq_tsc = slot->enqueue_tsc;
+            book->process(slot->cmd, exec_sink);
+            ring->consume();
             const uint64_t done_tsc = lfq::rdtsc_end();
-            if (done_tsc >= msg.enqueue_tsc) {
-                if ((msg.seq & kRecoveredFlagBit) != 0) {
-                    recovered_ring_to_book_cycles.push_back(done_tsc - msg.enqueue_tsc);
+            if (done_tsc >= enq_tsc) {
+                if ((seq & kRecoveredFlagBit) != 0) {
+                    recovered_ring_to_book_hist.record(done_tsc - enq_tsc);
                 } else {
-                    steady_wire_to_book_cycles.push_back(done_tsc - msg.enqueue_tsc);
+                    steady_wire_to_book_hist.record(done_tsc - enq_tsc);
                 }
             }
             ++lob_cmds_processed;
@@ -577,17 +563,20 @@ int main(int argc, char** argv) {
     std::array<feed::net::ReadyEvent, 4> ready{};
 
     auto push_to_book = [&](const lob::OrderCommand& lcmd) noexcept {
-        lob::WireOrderMsg wire_msg{};
-        wire_msg.cmd = lcmd;
+        lob::WireOrderMsg* slot = nullptr;
+        while ((slot = ring->try_reserve()) == nullptr) {
+            lfq::cpu_relax();
+        }
+        slot->cmd = lcmd;
         const uint64_t seq = lob_cmds_pushed + 1;
         if (current_from_recovery) {
-            wire_msg.seq = seq | kRecoveredFlagBit;
-            wire_msg.enqueue_tsc = lfq::rdtsc_start();
+            slot->seq = seq | kRecoveredFlagBit;
+            slot->enqueue_tsc = lfq::rdtsc_start();
         } else {
-            wire_msg.seq = seq;
-            wire_msg.enqueue_tsc = current_wire_rx_tsc;
+            slot->seq = seq;
+            slot->enqueue_tsc = current_wire_rx_tsc;
         }
-        ring->push_spin(wire_msg);
+        ring->commit();
         ++lob_cmds_pushed;
     };
 
@@ -765,14 +754,12 @@ int main(int argc, char** argv) {
                     zero_rejects_ok &&
                     (myalloc_verify == 0);
 
-    const auto steady_lat = summarize_cycles(steady_wire_to_book_cycles);
-    const auto recov_lat = summarize_cycles(recovered_ring_to_book_cycles);
     const double avg_batch = batch_calls > 0
         ? static_cast<double>(batch_datagrams) / static_cast<double>(batch_calls)
         : 0.0;
 
     std::printf("=== End-to-End 4-Repo Trading Pipeline Report ===\n");
-    std::printf("Mode / Stack      : mode=%s | myalloc + SpscSeqRingBuffer + FlatTickOrderBook + FeedHandler\n",
+    std::printf("Mode / Stack      : mode=%s | myalloc + SpscSeqRingBuffer(0-copy) + FlatTickOrderBook(SwissOrderMap) + HdrHistogram\n",
                 gen_mode_name(cfg.mode));
     std::printf("Transport         : %s | Poller=%s | Batch=%s (size=%zu, avg=%.2f) | SO_BUSY_POLL=%s\n",
                 cfg.multicast ? "UDP Multicast" : "UDP Loopback Unicast",
@@ -825,8 +812,11 @@ int main(int argc, char** argv) {
     std::printf("Top of Book       : bid=%s%" PRId64 " (%" PRIu64 ") | ask=%s%" PRId64 " (%" PRIu64 ")\n",
                 tob.has_bid ? "" : "none(", tob.has_bid ? tob.best_bid : 0, tob.bid_qty,
                 tob.has_ask ? "" : "none(", tob.has_ask ? tob.best_ask : 0, tob.ask_qty);
-    print_latency_row("Steady Wire->Book", steady_lat, tsc_ghz);
-    print_latency_row("Recov/Buf Ring->Book", recov_lat, tsc_ghz);
+    print_latency_row("Steady Wire->Book", steady_wire_to_book_hist, tsc_ghz);
+    print_latency_row("Recov/Buf Ring->Book", recovered_ring_to_book_hist, tsc_ghz);
+    std::printf("SwissOrderMap Mem : book=%zu B | adapter=%zu B | hdr_hist=%zu B\n",
+                book->order_map_memory_bytes(), adapter->map_memory_bytes(),
+                LatencyHist::memory_bytes());
     std::printf("myalloc Telemetry : allocs=%" PRIu64 " frees=%" PRIu64
                 " direct_mmap=%" PRIu64 " os_mapped=%" PRIu64 " B peak=%" PRIu64
                 " B | verify_heap=[%s]\n",

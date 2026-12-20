@@ -44,8 +44,8 @@ flowchart LR
     UDPA --> POLL
     UDPB --> POLL
 
-    RING["lfq::SpscSeqRingBuffer (Lock-free-ring-buffer)"]
-    BOOK["lob::FlatTickOrderBook (limit-order-book-engine, Pinned Core 2)"]
+    RING["lfq::SpscSeqRingBuffer (try_reserve/try_peek zero-copy)"]
+    BOOK["lob::FlatTickOrderBook (SwissOrderMap SSE2, Pinned Core 2)"]
     ALLOC["myalloc (custom-memory-allocator, 64B-aligned startup arenas)"]
 
     ADAPT --> RING --> BOOK
@@ -70,10 +70,10 @@ flowchart LR
 - `include/feed/checksum.hpp` — Canonical field-wise 64-bit FNV-1a checksum (`Fnv1a64`) and per-message hash helper for order-independent diagnostics.
 - `include/feed/socket.hpp` & `src/socket.cpp` — RAII `UdpSocket` (unicast + multicast TX/RX, `recv_batch()` using **`recvmmsg()`** on Linux / bounded `recv()` loop on Windows, and **`set_busy_poll()`** for Linux `SO_BUSY_POLL`), `TcpSocket`, and fixed-capacity `Poller` (**real `epoll` on Linux, `WSAPoll` on Windows**, `poll` on other POSIX), keeping all OS headers out of public headers.
 - `include/feed/myalloc_memory.hpp` — RAII C++ wrapper over `custom-memory-allocator` (`my_aligned_alloc`, `my_free`, `my_alloc_get_stats`, `my_alloc_verify_heap`) providing 64-byte cache-line-aligned allocations for pipeline objects and adapter tables.
-- `include/feed/lob_adapter.hpp` — Zero-allocation (post-init) `ItchToLobAdapter` translating ITCH `feed::OrderCommand` (64 B) → `lob::OrderCommand` (32 B) for `FlatTickOrderBook` (tracks per-`order_ref` `{price_ticks, qty, side}` in a `myalloc`-backed table so partial cancels `'X'`, replaces `'U'`, and executions `'E'` translate cleanly).
-- `src/full_stack_demo.cpp` — Complete 4-repo end-to-end pipeline: broadcaster (unicast or `--multicast`) + `TcpRecoveryServer` + pinned `Poller`/A/B feed-handler core (`feed::AbArbitrator` + `ReorderBuffer` + `ItchToLobAdapter`) → `lfq::SpscSeqRingBuffer<lob::WireOrderMsg, 16384>` → pinned consumer core running `lob::FlatTickOrderBook<65536>`, backed by `myalloc`.
-- `tests/test_full_stack.cpp` — 6 integration tests verifying `myalloc` wrapper alignment/heap integrity, `ItchToLobAdapter` translations, end-to-end TCP gap-fill → `FlatTickOrderBook` invariants, `ExchangeL3` & `CrossingMatch` FIFO `ReferenceBook` parity (`rejected=0`, `untracked=0`), and `UdpSocket::recv_batch()`.
-- `third_party/` — Git submodules linking the three sibling repos (`custom-memory-allocator`, `Lock-free-ring-buffer`, `limit-order-book-engine`).
+- `include/feed/lob_adapter.hpp` — Zero-allocation (post-init) `ItchToLobAdapter` translating ITCH `feed::OrderCommand` (64 B) → `lob::OrderCommand` (40 B, with `timestamp`, `trader_id`, and `StpPolicy`) for `FlatTickOrderBook`. Uses `lob::SwissOrderMap` (SSE2 16-wide SIMD) + a `myalloc`-backed `OrderState` pool with recycled indices, supporting arbitrary sparse 64-bit exchange `order_ref`s bounded by live orders.
+- `src/full_stack_demo.cpp` — Complete 4-repo end-to-end pipeline: broadcaster (unicast or `--multicast`) + `TcpRecoveryServer` + pinned `Poller`/A/B feed-handler core (`feed::AbArbitrator` + `ReorderBuffer` + `ItchToLobAdapter`) → zero-copy `lfq::SpscSeqRingBuffer<lob::WireOrderMsg, 16384>` (`try_reserve`/`commit` + `try_peek`/`consume`) → pinned consumer core running `lob::FlatTickOrderBook<65536, lob::SwissOrderMap>`, measured with L1-resident `lfq::HdrHistogram<6, 36>` (`18,992 B`) and backed by `myalloc`.
+- `tests/test_full_stack.cpp` — 7 integration tests verifying `myalloc` wrapper alignment/heap integrity, `ItchToLobAdapter` translations, sparse 64-bit `order_ref` handling via `SwissOrderMap`, zero-copy SPSC + TCP gap-fill → `FlatTickOrderBook` invariants, `ExchangeL3` & `CrossingMatch` FIFO `ReferenceBook` parity (`rejected=0`, `untracked=0`), and `UdpSocket::recv_batch()`.
+- `third_party/` — Git submodules linking the three sibling repos (`custom-memory-allocator`, `Lock-free-ring-buffer` @ `839c343`, `limit-order-book-engine` @ `40f4830`).
 - `src/tick_generator.hpp` — Deterministic PRNG (`SplitMix64`) multi-symbol tick replay generator covering all 6 message types.
 - `src/consistent_tick_generator.hpp` — Exchange-consistent single-symbol ITCH generator backed by an independent `std::map` + `std::deque` FIFO `ReferenceBook` (`ExchangeL3` exercises all 6 types with non-crossing `'A'`; `CrossingMatch` drives real FIFO trades — both achieve `rejected=0`, `untracked=0`, and full snapshot parity).
 - `scripts/bench_linux.sh` — Turnkey Linux benchmark script (`epoll` + `recvmmsg` + `SO_BUSY_POLL=50 us` + `perf stat` + `glibc` vs `LD_PRELOAD=libmyalloc.so`).
@@ -170,18 +170,18 @@ Calibrated serialized RDTSC/RDTSCP timer: **2.611 GHz** (note: `lfence + rdtsc +
 
 ### End-to-End 4-Repo Stack (`full_stack_demo`, 50,000 ITCH msgs, `AAPL` `locate=1`)
 
-Wired pipeline: `udp-binary-feed-handler` + `custom-memory-allocator` (`myalloc`) + `Lock-free-ring-buffer` (`lfq::SpscSeqRingBuffer`) + `limit-order-book-engine` (`lob::FlatTickOrderBook`), with `--drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100` (`feed_core=0`, `engine_core=2`, `Poller=WSAPoll`, `Batch=recv-loop`, `TCP` fired only for the exact `12` simultaneous A+B drops / `120` msgs recovered, `err=0`):
+Wired pipeline: `udp-binary-feed-handler` + `custom-memory-allocator` (`myalloc`) + `Lock-free-ring-buffer` (`lfq::SpscSeqRingBuffer` zero-copy + `lfq::HdrHistogram`) + `limit-order-book-engine` (`lob::FlatTickOrderBook<65536, lob::SwissOrderMap>`), with `--drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100` (`feed_core=0`, `engine_core=2`, `Poller=WSAPoll`, `Batch=recv-loop`, `TCP` fired only for simultaneous A+B drops, `err=0`):
 
-- **`--mode consistent` (Unicast & Multicast `239.255.10.1:32001` / `239.255.10.2:32002`, all 6 ITCH types):**
+- **`--mode consistent` (all 6 ITCH types):**
   - `55,961` LOB cmds (`adds=22574`, `cancels=5385`, `mods=4447`, `replaces=8539`, `execs=6477`, `prints=2575`)
   - **`filtered=0`, `untracked=0`, `rejected=0`**, `active=13593`, `bid=18361 (714800) | ask=18362 (442500)`
   - `Ordered FNV-1a 64`: **`0x6341a95900131135` [MATCH]** · `validate_invariants()` **[PASS]** · **`Ref Book Parity: snapshot=[MATCH]`** (exact FIFO order-for-order equality against independent `ReferenceBook`)
-  - `myalloc`: `6` live 64B-aligned `direct_mmap` allocations (`4,128,768 B`), **`verify_heap=[PASS]`**
+  - `SwissOrderMap Mem`: `book=8,912,912 B` | `adapter=2,228,240 B` | `hdr_hist=18,992 B` · `myalloc`: `7` live 64B-aligned `direct_mmap` allocations (`4,530,176 B`), **`verify_heap=[PASS]`**
 - **`--mode match` (Crossing order-entry mode):**
   - `58,497` LOB cmds (`adds=30814`, `cancels=10683`, `replaces=8500`)
   - **`filtered=0`, `untracked=0`, `rejected=0`**, `active=54`, `bid=18792 (1300) | ask=18793 (100)`
   - `Ordered FNV-1a 64`: **`0x6e995c7d23d795fb` [MATCH]** · **`trades=18210 / traded_qty=5647300 [MATCH]`** · **`Ref Book Parity: snapshot=[MATCH]`** · `validate_invariants()` **[PASS]**
-- **Separated Latency Histograms (`full_stack_demo`):**
+- **Separated Latency Histograms (`lfq::HdrHistogram<6, 36>`, `18,992 B` L1-resident):**
   - `Steady Wire->Book` measures direct in-order UDP `recv_batch` → `FlatTickOrderBook::process()` done; `Recov/Buf Ring->Book` isolates messages drained from `ReorderBuffer` or TCP recovery.
   - *(Note: on the 4-thread Windows desktop harness, `SpscSeqRingBuffer` → `FlatTickOrderBook` p50 measured `353.5 ns` unicast / `531.9 ns` multicast in the earlier single-hop `--mode legacy` run, and `3.1–4.1 us` p50 / ms-level p99+ spikes in the later full `Wire->Book` runs reflect Windows CPU frequency scaling and OS preemption/scheduling overhead. Use `bash scripts/bench_linux.sh` on native Linux with `epoll` + `recvmmsg` + `SO_BUSY_POLL` + `isolcpus` for clean tail latency.)*
 - **Batch Receive Note (`bench_feed`):**

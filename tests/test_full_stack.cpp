@@ -135,13 +135,76 @@ void test_itch_to_lob_adapter() {
     CHECK(adapter.stats().itch_filtered_out == 1);
 }
 
+void test_sparse_64bit_order_refs() {
+    constexpr uint64_t kRef1 = 0x00123456789ABCDEULL;
+    constexpr uint64_t kRef2 = 0xFEDCBA9876543210ULL;
+    constexpr uint64_t kRef3 = 0x7000000000000007ULL;
+
+    feed::integration::ItchToLobAdapter adapter(std::size_t{64}, 1, 100, 0);
+    auto book = feed::mem::make_myalloc_unique<
+        lob::FlatTickOrderBook<65536, lob::SwissOrderMap>>(lob::Price{0}, std::size_t{64});
+    lob::CountingSink sink;
+    auto push = [&](const lob::OrderCommand& lcmd) noexcept {
+        book->process(lcmd, sink);
+    };
+
+    feed::OrderCommand add{};
+    add.kind = feed::MsgKind::Add;
+    add.stock_locate = 1;
+    add.order_ref = kRef1;
+    add.side = feed::Side::Buy;
+    add.shares = 500;
+    add.price = 1850000;
+    adapter.translate(add, push);
+
+    feed::OrderCommand rep{};
+    rep.kind = feed::MsgKind::Modify;
+    rep.stock_locate = 1;
+    rep.order_ref = kRef1;
+    rep.new_order_ref = kRef2;
+    rep.shares = 400;
+    rep.price = 1850500;
+    adapter.translate(rep, push);
+
+    feed::OrderCommand sell{};
+    sell.kind = feed::MsgKind::Add;
+    sell.stock_locate = 1;
+    sell.order_ref = kRef3;
+    sell.side = feed::Side::Sell;
+    sell.shares = 150;
+    sell.price = 1851000;
+    adapter.translate(sell, push);
+
+    CHECK(sink.rejected == 0);
+    CHECK(adapter.stats().untracked_refs == 0);
+    CHECK(adapter.active_refs() == 2);
+    CHECK(book->active_orders() == 2);
+    CHECK(book->validate_invariants().ok);
+    const auto tob = book->top_of_book();
+    CHECK(tob.has_bid && tob.best_bid == 18505 && tob.bid_qty == 400);
+    CHECK(tob.has_ask && tob.best_ask == 18510 && tob.ask_qty == 150);
+
+    // Cancel kRef2 -> only kRef3 remains.
+    feed::OrderCommand cx{};
+    cx.kind = feed::MsgKind::Cancel;
+    cx.stock_locate = 1;
+    cx.order_ref = kRef2;
+    cx.shares = 0;
+    adapter.translate(cx, push);
+    CHECK(adapter.active_refs() == 1);
+    CHECK(book->active_orders() == 1);
+    CHECK(book->validate_invariants().ok);
+    CHECK(my_alloc_verify_heap() == 0);
+}
+
 void test_full_stack_recovery_to_book() {
     feed::net::SocketRuntime runtime;
     CHECK(runtime.ok());
 
     const auto session = feed::wire::make_session("STACKTEST1");
     auto ring = feed::mem::make_myalloc_unique<lfq::SpscSeqRingBuffer<lob::WireOrderMsg, 1024>>();
-    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536>>(lob::Price{0}, std::size_t{4096});
+    auto book = feed::mem::make_myalloc_unique<
+        lob::FlatTickOrderBook<65536, lob::SwissOrderMap>>(lob::Price{0}, std::size_t{4096});
     auto reorder = feed::mem::make_myalloc_unique<feed::ReorderBuffer<256>>(uint64_t{1});
     feed::integration::ItchToLobAdapter adapter(128, 1, 100, 0);
 
@@ -173,14 +236,20 @@ void test_full_stack_recovery_to_book() {
     uint32_t reg = client.desired_poll_events();
     CHECK(poller.add(client.raw_handle(), reg, 1));
 
-    // Pinned consumer thread running FlatTickOrderBook.
+    // Pinned consumer thread using zero-copy try_peek/consume on SpscSeqRingBuffer.
     lob::CountingSink sink;
     std::thread consumer([&]() {
-        lob::WireOrderMsg msg{};
         while (true) {
-            ring->pop_spin(msg);
-            if (msg.seq == UINT64_MAX) break;
-            book->process(msg.cmd, sink);
+            const lob::WireOrderMsg* slot = nullptr;
+            while ((slot = ring->try_peek()) == nullptr) {
+                lfq::cpu_relax();
+            }
+            if (slot->seq == UINT64_MAX) {
+                ring->consume();
+                break;
+            }
+            book->process(slot->cmd, sink);
+            ring->consume();
         }
     });
 
@@ -191,10 +260,14 @@ void test_full_stack_recovery_to_book() {
         (void)reorder->submit(c, [&](const feed::OrderCommand& ord) noexcept {
             got_stream.update_command(ord);
             adapter.translate(ord, [&](const lob::OrderCommand& lcmd) noexcept {
-                lob::WireOrderMsg w{};
-                w.cmd = lcmd;
-                w.seq = ++pushed;
-                ring->push_spin(w);
+                lob::WireOrderMsg* slot = nullptr;
+                while ((slot = ring->try_reserve()) == nullptr) {
+                    lfq::cpu_relax();
+                }
+                slot->cmd = lcmd;
+                slot->seq = ++pushed;
+                slot->enqueue_tsc = 0;
+                ring->commit();
             });
         });
     };
@@ -282,7 +355,7 @@ void test_consistent_exchange_l3_parity() {
     feed::sim::ConsistentTickGenerator gen(
         kMsgs, feed::sim::ConsistentMode::ExchangeL3, 0x1337C0DEULL, 1, "AAPL");
     feed::integration::ItchToLobAdapter adapter(kMsgs * 2 + 64, 1, 100, 0);
-    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536>>(lob::Price{0}, std::size_t{65536});
+    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536, lob::SwissOrderMap>>(lob::Price{0}, std::size_t{65536});
     lob::CountingSink sink;
 
     while (gen.has_next()) {
@@ -307,7 +380,7 @@ void test_consistent_crossing_match_parity() {
     feed::sim::ConsistentTickGenerator gen(
         kMsgs, feed::sim::ConsistentMode::CrossingMatch, 0xABCD9876ULL, 1, "AAPL");
     feed::integration::ItchToLobAdapter adapter(kMsgs * 2 + 64, 1, 100, 0);
-    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536>>(lob::Price{0}, std::size_t{65536});
+    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536, lob::SwissOrderMap>>(lob::Price{0}, std::size_t{65536});
     lob::CountingSink sink;
 
     while (gen.has_next()) {
@@ -375,6 +448,7 @@ void test_udp_recv_batch() {
 int main() {
     RUN_TEST(test_myalloc_wrapper);
     RUN_TEST(test_itch_to_lob_adapter);
+    RUN_TEST(test_sparse_64bit_order_refs);
     RUN_TEST(test_full_stack_recovery_to_book);
     RUN_TEST(test_consistent_exchange_l3_parity);
     RUN_TEST(test_consistent_crossing_match_parity);
