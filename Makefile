@@ -62,11 +62,11 @@ $(BENCH_BIN): src/bench_feed.cpp src/tick_generator.hpp $(BUILD)/socket.o includ
 	$(MKDIR)
 	$(CXX) $(CXXFLAGS) src/bench_feed.cpp $(BUILD)/socket.o -o $@ $(LDFLAGS) $(LIBS)
 
-$(TEST_STACK_BIN): tests/test_full_stack.cpp $(BUILD)/socket.o $(MYALLOC_OBJS) include/feed/*.hpp
+$(TEST_STACK_BIN): tests/test_full_stack.cpp src/consistent_tick_generator.hpp src/tick_generator.hpp $(BUILD)/socket.o $(MYALLOC_OBJS) include/feed/*.hpp
 	$(MKDIR)
 	$(CXX) $(CXXFLAGS) $(TP_INCS) tests/test_full_stack.cpp $(BUILD)/socket.o $(MYALLOC_OBJS) -o $@ $(LDFLAGS) $(LIBS)
 
-$(FULL_STACK_BIN): src/full_stack_demo.cpp src/tick_generator.hpp $(BUILD)/socket.o $(MYALLOC_OBJS) include/feed/*.hpp
+$(FULL_STACK_BIN): src/full_stack_demo.cpp src/consistent_tick_generator.hpp src/tick_generator.hpp $(BUILD)/socket.o $(MYALLOC_OBJS) include/feed/*.hpp
 	$(MKDIR)
 	$(CXX) $(CXXFLAGS) $(TP_INCS) src/full_stack_demo.cpp $(BUILD)/socket.o $(MYALLOC_OBJS) -o $@ $(LDFLAGS) $(LIBS)
 
@@ -81,7 +81,8 @@ pipeline: $(PIPELINE_BIN)
 	./$(PIPELINE_BIN) --ab --drop-a 100 --drop-b 200 --reorder-every 50 --dup-every 75
 
 full-stack: $(FULL_STACK_BIN)
-	./$(FULL_STACK_BIN) --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
+	./$(FULL_STACK_BIN) --mode consistent --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
+	./$(FULL_STACK_BIN) --mode match --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
 
 bench: $(BENCH_BIN)
 	./$(BENCH_BIN)

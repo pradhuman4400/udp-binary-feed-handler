@@ -69,8 +69,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/custom-memory-allocator/src/a
             add_executable(${tgt} tests/test_full_stack.cpp)
         else()
             add_executable(${tgt} src/full_stack_demo.cpp)
-            target_include_directories(${tgt} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         endif()
+        target_include_directories(${tgt} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_include_directories(${tgt} SYSTEM PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Lock-free-ring-buffer/include
             ${CMAKE_CURRENT_SOURCE_DIR}/third_party/limit-order-book-engine/include)
@@ -82,5 +82,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/custom-memory-allocator/src/a
     endforeach()
 
     add_test(NAME full_stack_unit COMMAND test_full_stack)
-    add_test(NAME full_stack_e2e COMMAND full_stack_demo --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100)
+    add_test(NAME full_stack_consistent_l3 COMMAND full_stack_demo --mode consistent --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100)
+    add_test(NAME full_stack_consistent_match COMMAND full_stack_demo --mode match --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100)
 endif()

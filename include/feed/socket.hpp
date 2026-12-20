@@ -37,6 +37,12 @@ struct IoResult {
     int error_code{0};
 };
 
+struct BatchRecvResult {
+    IoStatus status{IoStatus::Error};
+    std::size_t count{0};
+    int error_code{0};
+};
+
 inline constexpr std::uintptr_t kInvalidSocketHandle = ~std::uintptr_t{0};
 
 // Thin RAII non-blocking UDP socket wrapper keeping OS headers out of callers.
@@ -69,6 +75,8 @@ public:
     [[nodiscard]] bool set_multicast_loop(bool enabled) noexcept;
 
     [[nodiscard]] bool set_non_blocking(bool enabled) noexcept;
+    // Linux SO_BUSY_POLL (microseconds). Returns false on platforms without support.
+    [[nodiscard]] bool set_busy_poll(int usec) noexcept;
     [[nodiscard]] int actual_rcvbuf() const noexcept;
     [[nodiscard]] int actual_sndbuf() const noexcept;
     [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
@@ -85,6 +93,15 @@ public:
     [[nodiscard]] bool connect_peer(std::string_view dest_ip, uint16_t dest_port) noexcept;
     [[nodiscard]] IoResult send(const std::byte* data, std::size_t len) const noexcept;
     [[nodiscard]] IoResult recv(std::byte* buf, std::size_t cap) const noexcept;
+
+    // Batch non-blocking receive into contiguous slab [slot * stride, slot * stride + stride).
+    // Uses recvmmsg() on Linux and a bounded non-blocking recv() loop on Windows/other POSIX.
+    static constexpr std::size_t kMaxBatchSize = 64;
+    [[nodiscard]] BatchRecvResult recv_batch(std::byte* slab,
+                                             std::size_t stride,
+                                             std::size_t max_msgs,
+                                             std::span<std::size_t> out_lens) const noexcept;
+    [[nodiscard]] static const char* recv_batch_backend_name() noexcept;
 
     [[nodiscard]] IoStatus wait_readable(int timeout_ms) const noexcept;
     void close() noexcept;

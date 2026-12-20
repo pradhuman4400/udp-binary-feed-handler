@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "feed/socket.hpp"
 
 #include <cstring>
@@ -275,6 +279,31 @@ bool UdpSocket::set_non_blocking(bool enabled) noexcept {
     return apply_non_blocking(to_native(handle_), enabled, last_error_);
 }
 
+bool UdpSocket::set_busy_poll(int usec) noexcept {
+    if (handle_ == kInvalidHandle || usec < 0) {
+        return false;
+    }
+#if defined(__linux__) && defined(SO_BUSY_POLL)
+    if (!set_sock_int_opt(to_native(handle_), SOL_SOCKET, SO_BUSY_POLL, usec)) {
+        last_error_ = native_last_error();
+        return false;
+    }
+    last_error_ = 0;
+    return true;
+#else
+    (void)usec;
+    return false;
+#endif
+}
+
+const char* UdpSocket::recv_batch_backend_name() noexcept {
+#if defined(__linux__)
+    return "recvmmsg";
+#else
+    return "recv-loop";
+#endif
+}
+
 bool UdpSocket::open_receiver(std::string_view bind_ip,
                               uint16_t port,
                               bool reuse_addr,
@@ -481,6 +510,61 @@ IoResult UdpSocket::send(const std::byte* data, std::size_t len) const noexcept 
 
 IoResult UdpSocket::recv(std::byte* buf, std::size_t cap) const noexcept {
     return do_recv(handle_, buf, cap);
+}
+
+BatchRecvResult UdpSocket::recv_batch(std::byte* slab,
+                                      std::size_t stride,
+                                      std::size_t max_msgs,
+                                      std::span<std::size_t> out_lens) const noexcept {
+    if (handle_ == kInvalidHandle || slab == nullptr || stride == 0 ||
+        max_msgs == 0 || out_lens.empty()) {
+        return {IoStatus::Error, 0, -1};
+    }
+
+    std::size_t batch = max_msgs;
+    if (batch > kMaxBatchSize) batch = kMaxBatchSize;
+    if (batch > out_lens.size()) batch = out_lens.size();
+
+#if defined(__linux__)
+    struct iovec iovs[kMaxBatchSize]{};
+    struct mmsghdr msgs[kMaxBatchSize]{};
+    for (std::size_t i = 0; i < batch; ++i) {
+        iovs[i].iov_base = slab + i * stride;
+        iovs[i].iov_len = stride;
+        msgs[i].msg_hdr.msg_iov = &iovs[i];
+        msgs[i].msg_hdr.msg_iovlen = 1;
+    }
+    const int rc = ::recvmmsg(to_native(handle_), msgs,
+                              static_cast<unsigned int>(batch),
+                              MSG_DONTWAIT, nullptr);
+    if (rc < 0) {
+        const int err = native_last_error();
+        return {is_would_block(err) ? IoStatus::WouldBlock : IoStatus::Error, 0, err};
+    }
+    if (rc == 0) {
+        return {IoStatus::WouldBlock, 0, 0};
+    }
+    for (int i = 0; i < rc; ++i) {
+        out_lens[static_cast<std::size_t>(i)] = static_cast<std::size_t>(msgs[i].msg_len);
+    }
+    return {IoStatus::Ok, static_cast<std::size_t>(rc), 0};
+#else
+    std::size_t got = 0;
+    while (got < batch) {
+        const IoResult r = do_recv(handle_, slab + got * stride, stride);
+        if (r.status == IoStatus::Ok) {
+            out_lens[got++] = r.bytes;
+            continue;
+        }
+        if (r.status == IoStatus::WouldBlock) {
+            return (got > 0) ? BatchRecvResult{IoStatus::Ok, got, 0}
+                             : BatchRecvResult{IoStatus::WouldBlock, 0, r.error_code};
+        }
+        return (got > 0) ? BatchRecvResult{IoStatus::Ok, got, 0}
+                         : BatchRecvResult{IoStatus::Error, 0, r.error_code};
+    }
+    return {IoStatus::Ok, got, 0};
+#endif
 }
 
 IoStatus UdpSocket::wait_readable(int timeout_ms) const noexcept {

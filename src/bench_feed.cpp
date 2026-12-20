@@ -292,8 +292,9 @@ void bench_packet_decode(double ghz, std::size_t iters) {
     do_not_optimize(sink);
 }
 
-void bench_loopback_udp(uint64_t total_packets, uint16_t msgs_per_packet) {
-    std::printf("\n=== Loopback UDP Throughput (127.0.0.1, %u msgs/pkt) ===\n",
+void bench_loopback_udp(uint64_t total_packets, uint16_t msgs_per_packet, bool use_batch) {
+    std::printf("\n=== Loopback UDP Throughput (%s, 127.0.0.1, %u msgs/pkt) ===\n",
+                use_batch ? feed::net::UdpSocket::recv_batch_backend_name() : "single-recv",
                 msgs_per_packet);
 
     feed::net::SocketRuntime runtime;
@@ -354,7 +355,10 @@ void bench_loopback_udp(uint64_t total_packets, uint16_t msgs_per_packet) {
         tx_done.store(true, std::memory_order_release);
     });
 
-    std::array<std::byte, 2048> rx_buf{};
+    constexpr std::size_t kStride = 2048;
+    constexpr std::size_t kBatch = 32;
+    std::vector<std::byte> rx_slab(kBatch * kStride);
+    std::array<std::size_t, kBatch> rx_lens{};
     feed::FeedHandler handler(1);
     uint64_t rx_pkts = 0;
     uint64_t rx_msgs = 0;
@@ -364,13 +368,51 @@ void bench_loopback_udp(uint64_t total_packets, uint16_t msgs_per_packet) {
     bool idle_armed = false;
 
     while (true) {
-        const auto io = rx.recv(rx_buf.data(), rx_buf.size());
+        if (use_batch) {
+            const auto br = rx.recv_batch(rx_slab.data(), kStride, kBatch, rx_lens);
+            if (br.status == feed::net::IoStatus::Ok && br.count > 0) {
+                idle_armed = false;
+                bool eos_done = false;
+                for (std::size_t i = 0; i < br.count; ++i) {
+                    ++rx_pkts;
+                    rx_bytes += rx_lens[i];
+                    const auto res = handler.process_datagram(
+                        rx_slab.data() + i * kStride, rx_lens[i],
+                        [&](const feed::OrderCommand& cmd) noexcept {
+                            sink += cmd.price;
+                        });
+                    rx_msgs += res.messages_emitted;
+                    if (res.seq.is_end_of_session && tx_done.load(std::memory_order_acquire) &&
+                        handler.tracker().stats().end_of_session >= 3) {
+                        eos_done = true;
+                        break;
+                    }
+                }
+                if (eos_done) break;
+                continue;
+            }
+            if (br.status == feed::net::IoStatus::WouldBlock) {
+                if (tx_done.load(std::memory_order_acquire)) {
+                    if (!idle_armed) {
+                        idle_since = std::chrono::steady_clock::now();
+                        idle_armed = true;
+                    } else if (std::chrono::steady_clock::now() - idle_since >
+                               std::chrono::milliseconds(handler.tracker().end_of_session() ? 20 : 250)) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+
+        const auto io = rx.recv(rx_slab.data(), kStride);
         if (io.status == feed::net::IoStatus::Ok) {
             idle_armed = false;
             ++rx_pkts;
             rx_bytes += io.bytes;
             const auto res = handler.process_datagram(
-                rx_buf.data(), io.bytes, [&](const feed::OrderCommand& cmd) noexcept {
+                rx_slab.data(), io.bytes, [&](const feed::OrderCommand& cmd) noexcept {
                     sink += cmd.price;
                 });
             rx_msgs += res.messages_emitted;
@@ -427,6 +469,7 @@ int main() {
 
     bench_single_message(ghz, 100000);
     bench_packet_decode(ghz, 50000);
-    bench_loopback_udp(20000, 10);
+    bench_loopback_udp(20000, 10, false);
+    bench_loopback_udp(20000, 10, true);
     return 0;
 }

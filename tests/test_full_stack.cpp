@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 
+#include "consistent_tick_generator.hpp"
 #include "feed/ab_arbitrator.hpp"
 #include "feed/checksum.hpp"
 #include "feed/lob_adapter.hpp"
@@ -243,12 +244,141 @@ void test_full_stack_recovery_to_book() {
     CHECK(my_alloc_verify_heap() == 0);
 }
 
+bool snapshots_equal(const feed::sim::RefBookSnapshot& ref,
+                     const lob::BookSnapshot& actual) {
+    if (ref.total_orders != actual.total_orders ||
+        ref.bid_total_qty != actual.bid_total_qty ||
+        ref.ask_total_qty != actual.ask_total_qty ||
+        ref.bids.size() != actual.bids.size() ||
+        ref.asks.size() != actual.asks.size()) {
+        return false;
+    }
+    auto eq_side = [](const std::vector<feed::sim::RefLevel>& r,
+                      const std::vector<lob::LevelSnapshot>& a) {
+        for (std::size_t i = 0; i < r.size(); ++i) {
+            if (r[i].price_ticks != a[i].price ||
+                r[i].total_qty != a[i].total_qty ||
+                r[i].orders.size() != a[i].orders.size()) {
+                return false;
+            }
+            for (std::size_t j = 0; j < r[i].orders.size(); ++j) {
+                const lob::Side s = (r[i].orders[j].side == feed::Side::Buy)
+                    ? lob::Side::Buy : lob::Side::Sell;
+                if (r[i].orders[j].order_id != a[i].orders[j].id ||
+                    r[i].orders[j].price_ticks != a[i].orders[j].price ||
+                    r[i].orders[j].qty != a[i].orders[j].qty ||
+                    s != a[i].orders[j].side) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    return eq_side(ref.bids, actual.bids) && eq_side(ref.asks, actual.asks);
+}
+
+void test_consistent_exchange_l3_parity() {
+    constexpr std::size_t kMsgs = 5000;
+    feed::sim::ConsistentTickGenerator gen(
+        kMsgs, feed::sim::ConsistentMode::ExchangeL3, 0x1337C0DEULL, 1, "AAPL");
+    feed::integration::ItchToLobAdapter adapter(kMsgs * 2 + 64, 1, 100, 0);
+    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536>>(0, 65536);
+    lob::CountingSink sink;
+
+    while (gen.has_next()) {
+        const feed::OrderCommand cmd = gen.next();
+        adapter.translate(cmd, [&](const lob::OrderCommand& lcmd) noexcept {
+            book->process(lcmd, sink);
+        });
+    }
+
+    CHECK(sink.rejected == 0);
+    CHECK(adapter.stats().untracked_refs == 0);
+    CHECK(adapter.stats().trade_prints > 0);
+    CHECK(adapter.stats().executes_emitted > 0);
+    CHECK(adapter.stats().replaces_emitted > 0);
+    CHECK(book->validate_invariants().ok);
+    CHECK(snapshots_equal(gen.reference_book().snapshot(), book->snapshot()));
+    CHECK(my_alloc_verify_heap() == 0);
+}
+
+void test_consistent_crossing_match_parity() {
+    constexpr std::size_t kMsgs = 5000;
+    feed::sim::ConsistentTickGenerator gen(
+        kMsgs, feed::sim::ConsistentMode::CrossingMatch, 0xABCD9876ULL, 1, "AAPL");
+    feed::integration::ItchToLobAdapter adapter(kMsgs * 2 + 64, 1, 100, 0);
+    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536>>(0, 65536);
+    lob::CountingSink sink;
+
+    while (gen.has_next()) {
+        const feed::OrderCommand cmd = gen.next();
+        adapter.translate(cmd, [&](const lob::OrderCommand& lcmd) noexcept {
+            book->process(lcmd, sink);
+        });
+    }
+
+    CHECK(sink.rejected == 0);
+    CHECK(adapter.stats().untracked_refs == 0);
+    CHECK(gen.reference_book().trade_count() > 0);
+    CHECK(sink.trades == gen.reference_book().trade_count());
+    CHECK(sink.traded_qty == gen.reference_book().traded_qty());
+    CHECK(book->validate_invariants().ok);
+    CHECK(snapshots_equal(gen.reference_book().snapshot(), book->snapshot()));
+    CHECK(my_alloc_verify_heap() == 0);
+}
+
+void test_udp_recv_batch() {
+    feed::net::SocketRuntime runtime;
+    CHECK(runtime.ok());
+
+    feed::net::UdpSocket rx;
+    CHECK(rx.open_receiver("127.0.0.1", 0, true, true, 1024 * 1024));
+    feed::net::UdpSocket tx;
+    CHECK(tx.open_sender(false, 1024 * 1024));
+    CHECK(tx.connect_peer("127.0.0.1", rx.bound_port()));
+
+    constexpr int kCount = 8;
+    feed::wire::PacketBuilder b;
+    for (int i = 0; i < kCount; ++i) {
+        const std::size_t len = b.finalize_heartbeat(static_cast<uint64_t>(i + 1));
+        CHECK(tx.send(b.data(), len).status == feed::net::IoStatus::Ok);
+    }
+
+    constexpr std::size_t kStride = 128;
+    std::array<std::byte, 16 * kStride> slab{};
+    std::array<std::size_t, 16> lens{};
+    int total_got = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (total_got < kCount && std::chrono::steady_clock::now() < deadline) {
+        const auto br = rx.recv_batch(slab.data(), kStride, 16, lens);
+        if (br.status == feed::net::IoStatus::Ok) {
+            for (std::size_t i = 0; i < br.count; ++i) {
+                CHECK(lens[i] == feed::wire::kPacketHeaderSize);
+                feed::PacketHeader hdr{};
+                CHECK(feed::parse_packet_header(
+                          slab.data() + i * kStride, lens[i], hdr) ==
+                      feed::ParseStatus::Heartbeat);
+                ++total_got;
+            }
+        } else if (br.status == feed::net::IoStatus::WouldBlock) {
+            (void)rx.wait_readable(50);
+        } else {
+            CHECK(false);
+            break;
+        }
+    }
+    CHECK(total_got == kCount);
+}
+
 }  // namespace
 
 int main() {
     RUN_TEST(test_myalloc_wrapper);
     RUN_TEST(test_itch_to_lob_adapter);
     RUN_TEST(test_full_stack_recovery_to_book);
+    RUN_TEST(test_consistent_exchange_l3_parity);
+    RUN_TEST(test_consistent_crossing_match_parity);
+    RUN_TEST(test_udp_recv_batch);
     std::printf("\nSummary: %d full-stack tests run, %d failure(s)\n", g_tests, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

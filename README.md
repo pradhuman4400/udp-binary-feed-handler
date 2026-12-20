@@ -4,7 +4,55 @@
 
 Zero-allocation, alignment-safe C++23/C++20 binary market data feed handler modeled after **MoldUDP64** (packet framing & message-level sequencing), **NASDAQ ITCH 5.0** (fixed-size big-endian binary messages), and **SoupBinTCP** (framed TCP gap-fill recovery).
 
-Includes both the tight Milestone 1 loopback replay harness and the full Milestone 2 pipeline: **UDP multicast broadcaster**, **A/B feed arbitration**, **`epoll`/`WSAPoll` non-blocking multiplexing**, **TCP gap-fill recovery server/client**, and a **fixed-capacity reorder buffer** restoring exact order-sensitive checksums.
+Includes both the tight Milestone 1 loopback replay harness and the full Milestone 2 pipeline: **UDP multicast broadcaster**, **A/B feed arbitration**, **`epoll`/`WSAPoll` non-blocking multiplexing**, **`recvmmsg` batch receive & `SO_BUSY_POLL` hooks**, **TCP gap-fill recovery server/client**, **fixed-capacity reorder buffer**, and **exchange-consistent ground-truth book parity verification**.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph PUB["Publisher / Broadcaster"]
+        GEN["ConsistentTickGenerator / TickGenerator"]
+        STORE["ReplayStore (lock-free append-only)"]
+        TCPS["TcpRecoveryServer (SoupBinTCP)"]
+        GEN --> STORE
+        STORE --> TCPS
+    end
+
+    subgraph NET["Transport"]
+        UDPA["UDP Feed A (Multicast / Unicast)"]
+        UDPB["UDP Feed B (Redundant Leg)"]
+        TCPC_WIRE["TCP Gap-Fill Channel"]
+    end
+
+    GEN --> UDPA
+    GEN --> UDPB
+    TCPS <--> TCPC_WIRE
+
+    subgraph FEED["Feed Handler Thread (Pinned Core 0)"]
+        POLL["Poller (epoll / WSAPoll) + recv_batch (recvmmsg)"]
+        ARB["AbArbitrator + SequenceTracker"]
+        TCPC["TcpRecoveryClient (dedup + prune_unsent)"]
+        REORD["ReorderBuffer (strict seq order)"]
+        ADAPT["ItchToLobAdapter (64B ITCH -> 32B LOB)"]
+        POLL --> ARB
+        ARB -.->|"gap ranges"| TCPC
+        TCPC <--> TCPC_WIRE
+        TCPC -.->|"recovered msgs"| ARB
+        ARB --> REORD --> ADAPT
+    end
+
+    UDPA --> POLL
+    UDPB --> POLL
+
+    RING["lfq::SpscSeqRingBuffer (Lock-free-ring-buffer)"]
+    BOOK["lob::FlatTickOrderBook (limit-order-book-engine, Pinned Core 2)"]
+    ALLOC["myalloc (custom-memory-allocator, 64B-aligned startup arenas)"]
+
+    ADAPT --> RING --> BOOK
+    ALLOC -.->|"ReorderBuffer, Adapter"| FEED
+    ALLOC -.->|"ring storage"| RING
+    ALLOC -.->|"book wrapper"| BOOK
+```
 
 ## Layout
 
@@ -20,13 +68,15 @@ Includes both the tight Milestone 1 loopback replay harness and the full Milesto
 - `include/feed/recovery_client.hpp` — Non-blocking `TcpRecoveryClient` with fixed-capacity request dedup queue and `prune_unsent()` (cancels queued gaps already rescued by Feed B).
 - `include/feed/reorder_buffer.hpp` — Power-of-two fixed circular `ReorderBuffer` delivering `OrderCommand`s in strict monotonic sequence order (zero-copy direct fast path when no gap is open).
 - `include/feed/checksum.hpp` — Canonical field-wise 64-bit FNV-1a checksum (`Fnv1a64`) and per-message hash helper for order-independent diagnostics.
-- `include/feed/socket.hpp` & `src/socket.cpp` — RAII `UdpSocket` (unicast + multicast TX/RX options), `TcpSocket` (non-blocking connect/listen/accept/nodelay), and fixed-capacity `Poller` (**real `epoll` on Linux, `WSAPoll` on Windows**, `poll` on other POSIX), keeping all OS headers out of public headers.
+- `include/feed/socket.hpp` & `src/socket.cpp` — RAII `UdpSocket` (unicast + multicast TX/RX, `recv_batch()` using **`recvmmsg()`** on Linux / bounded `recv()` loop on Windows, and **`set_busy_poll()`** for Linux `SO_BUSY_POLL`), `TcpSocket`, and fixed-capacity `Poller` (**real `epoll` on Linux, `WSAPoll` on Windows**, `poll` on other POSIX), keeping all OS headers out of public headers.
 - `include/feed/myalloc_memory.hpp` — RAII C++ wrapper over `custom-memory-allocator` (`my_aligned_alloc`, `my_free`, `my_alloc_get_stats`, `my_alloc_verify_heap`) providing 64-byte cache-line-aligned allocations for pipeline objects and adapter tables.
 - `include/feed/lob_adapter.hpp` — Zero-allocation (post-init) `ItchToLobAdapter` translating ITCH `feed::OrderCommand` (64 B) → `lob::OrderCommand` (32 B) for `FlatTickOrderBook` (tracks per-`order_ref` `{price_ticks, qty, side}` in a `myalloc`-backed table so partial cancels `'X'`, replaces `'U'`, and executions `'E'` translate cleanly).
 - `src/full_stack_demo.cpp` — Complete 4-repo end-to-end pipeline: broadcaster (unicast or `--multicast`) + `TcpRecoveryServer` + pinned `Poller`/A/B feed-handler core (`feed::AbArbitrator` + `ReorderBuffer` + `ItchToLobAdapter`) → `lfq::SpscSeqRingBuffer<lob::WireOrderMsg, 16384>` → pinned consumer core running `lob::FlatTickOrderBook<65536>`, backed by `myalloc`.
-- `tests/test_full_stack.cpp` — 3 integration tests verifying `myalloc` wrapper alignment/heap integrity, `ItchToLobAdapter` translations, and end-to-end TCP gap-fill → `ReorderBuffer` → `SpscSeqRingBuffer` → `FlatTickOrderBook` invariants.
+- `tests/test_full_stack.cpp` — 6 integration tests verifying `myalloc` wrapper alignment/heap integrity, `ItchToLobAdapter` translations, end-to-end TCP gap-fill → `FlatTickOrderBook` invariants, `ExchangeL3` & `CrossingMatch` FIFO `ReferenceBook` parity (`rejected=0`, `untracked=0`), and `UdpSocket::recv_batch()`.
 - `third_party/` — Git submodules linking the three sibling repos (`custom-memory-allocator`, `Lock-free-ring-buffer`, `limit-order-book-engine`).
-- `src/tick_generator.hpp` — Deterministic PRNG (`SplitMix64`) tick replay generator covering all 6 message types.
+- `src/tick_generator.hpp` — Deterministic PRNG (`SplitMix64`) multi-symbol tick replay generator covering all 6 message types.
+- `src/consistent_tick_generator.hpp` — Exchange-consistent single-symbol ITCH generator backed by an independent `std::map` + `std::deque` FIFO `ReferenceBook` (`ExchangeL3` exercises all 6 types with non-crossing `'A'`; `CrossingMatch` drives real FIFO trades — both achieve `rejected=0`, `untracked=0`, and full snapshot parity).
+- `scripts/bench_linux.sh` — Turnkey Linux benchmark script (`epoll` + `recvmmsg` + `SO_BUSY_POLL=50 us` + `perf stat` + `glibc` vs `LD_PRELOAD=libmyalloc.so`).
 - `src/replay_driver.cpp` — Milestone 1 loopback UDP replay CLI with optional simulated packet drop, duplication, reordering, heartbeats, and checksum verification.
 - `src/pipeline_demo.cpp` — Milestone 2 end-to-end publisher/multicast broadcaster + TCP recovery server + `Poller` receiver with optional A/B arbitration, grace timer, and `ReorderBuffer`.
 - `src/bench_feed.cpp` — Serialized `rdtsc`/`rdtscp` parse-only latency benchmark (cycles + ns) and loopback UDP throughput benchmark.
@@ -72,8 +122,12 @@ mingw32-make -j4 all          # or: make -j4 all  (STD=c++20 also supported)
 
 # Full 4-repo wired pipeline (requires submodules: git clone --recurse-submodules ...)
 ./build/test_full_stack
-./build/full_stack_demo --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
-./build/full_stack_demo --messages 50000 --multicast --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
+./build/full_stack_demo --mode consistent --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
+./build/full_stack_demo --mode match --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
+./build/full_stack_demo --mode consistent --messages 50000 --multicast --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
+
+# Linux fast-path benchmark (epoll + recvmmsg + SO_BUSY_POLL + perf + LD_PRELOAD=libmyalloc.so)
+bash scripts/bench_linux.sh
 
 ./build/bench_feed
 ```
@@ -116,21 +170,23 @@ Calibrated serialized RDTSC/RDTSCP timer: **2.611 GHz** (note: `lfence + rdtsc +
 
 ### End-to-End 4-Repo Stack (`full_stack_demo`, 50,000 ITCH msgs, `AAPL` `locate=1`)
 
-Wired pipeline: `udp-binary-feed-handler` + `custom-memory-allocator` (`myalloc`) + `Lock-free-ring-buffer` (`lfq::SpscSeqRingBuffer`) + `limit-order-book-engine` (`lob::FlatTickOrderBook`):
+Wired pipeline: `udp-binary-feed-handler` + `custom-memory-allocator` (`myalloc`) + `Lock-free-ring-buffer` (`lfq::SpscSeqRingBuffer`) + `limit-order-book-engine` (`lob::FlatTickOrderBook`), with `--drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100` (`feed_core=0`, `engine_core=2`, `Poller=WSAPoll`, `Batch=recv-loop`, `TCP` fired only for the exact `12` simultaneous A+B drops / `120` msgs recovered, `err=0`):
 
-- Both **UDP Loopback Unicast** and **UDP Multicast** (`239.255.10.1:32001` & `239.255.10.2:32002`) with `--drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100`:
-  - Core pinning (distinct physical cores): `feed_core=0`, `engine_core=2` (calibrated `2.611 GHz`)
-  - TCP recovery fired only for the exact `12` simultaneous A+B drops (`120` msgs recovered, `err=0`)
-  - `Ordered FNV-1a 64`: **`0xdf1d148553322a33` [MATCH]**
-  - `FlatTickOrderBook`: `2,509` LOB cmds → `accepted=1268`, `cancelled=16`, `modified=19`, `trades=1910`, `traded_qty=1037100`, `active=232`, `bid=18413 (500) | ask=18420 (3500)`, **`validate_invariants() [PASS]`**
-  - `SpscSeqRingBuffer` → `FlatTickOrderBook` latency (p50): **`923 cyc (353.5 ns)`** (unicast), **`1389 cyc (531.9 ns)`** (multicast). *(Note: both the unicast/multicast p50 spread and p99/max spikes reflect Windows OS preemption/scheduling overhead on the 4-thread desktop harness; Linux `epoll` + isolated cores remove most of that tail.)*
-  - `myalloc`: `5` live 64B-aligned `direct_mmap` allocations (`3,194,880 B`), **`my_alloc_verify_heap() [PASS]`**. On Linux, `LD_PRELOAD=libmyalloc.so` also intercepts `FlatTickOrderBook`'s internal `SlabPool` / level allocations.
+- **`--mode consistent` (Unicast & Multicast `239.255.10.1:32001` / `239.255.10.2:32002`, all 6 ITCH types):**
+  - `55,961` LOB cmds (`adds=22574`, `cancels=5385`, `mods=4447`, `replaces=8539`, `execs=6477`, `prints=2575`)
+  - **`filtered=0`, `untracked=0`, `rejected=0`**, `active=13593`, `bid=18361 (714800) | ask=18362 (442500)`
+  - `Ordered FNV-1a 64`: **`0x6341a95900131135` [MATCH]** · `validate_invariants()` **[PASS]** · **`Ref Book Parity: snapshot=[MATCH]`** (exact FIFO order-for-order equality against independent `ReferenceBook`)
+  - `myalloc`: `6` live 64B-aligned `direct_mmap` allocations (`4,128,768 B`), **`verify_heap=[PASS]`**
+- **`--mode match` (Crossing order-entry mode):**
+  - `58,497` LOB cmds (`adds=30814`, `cancels=10683`, `replaces=8500`)
+  - **`filtered=0`, `untracked=0`, `rejected=0`**, `active=54`, `bid=18792 (1300) | ask=18793 (100)`
+  - `Ordered FNV-1a 64`: **`0x6e995c7d23d795fb` [MATCH]** · **`trades=18210 / traded_qty=5647300 [MATCH]`** · **`Ref Book Parity: snapshot=[MATCH]`** · `validate_invariants()` **[PASS]**
+- **Separated Latency Histograms (`full_stack_demo`):**
+  - `Steady Wire->Book` measures direct in-order UDP `recv_batch` → `FlatTickOrderBook::process()` done; `Recov/Buf Ring->Book` isolates messages drained from `ReorderBuffer` or TCP recovery.
+  - *(Note: on the 4-thread Windows desktop harness, `SpscSeqRingBuffer` → `FlatTickOrderBook` p50 measured `353.5 ns` unicast / `531.9 ns` multicast in the earlier single-hop `--mode legacy` run, and `3.1–4.1 us` p50 / ms-level p99+ spikes in the later full `Wire->Book` runs reflect Windows CPU frequency scaling and OS preemption/scheduling overhead. Use `bash scripts/bench_linux.sh` on native Linux with `epoll` + `recvmmsg` + `SO_BUSY_POLL` + `isolcpus` for clean tail latency.)*
+- **Batch Receive Note (`bench_feed`):**
+  - In a single isolated Windows comparison run, `recv_batch` (`recv-loop` fallback) delivered `663,892 msg/s` vs `618,229 msg/s` for `single-recv` (`+7.4%`) on the same run (invariant TSC stayed `2.611 GHz` while desktop power scaling reduced absolute rate vs. the earlier `1.28 M msg/s` baseline). On Linux, `recv_batch()` dispatches straight to **`recvmmsg()`** in one syscall.
 
 ### Windows Winsock vs. Linux Notes
 
-`Poller` automatically selects **`epoll`** on Linux and **`WSAPoll`** on Windows. For peak Linux throughput and tail latency:
-
-- Replace single `recv()` with `recvmmsg()` to amortize syscall cost across bursts
-- Enable `SO_BUSY_POLL`, isolate CPU cores (`isolcpus`), and pin feed + engine threads
-- Size `SO_RCVBUF` against `net.core.rmem_max`
-- Optionally run with `LD_PRELOAD=third_party/custom-memory-allocator/build/libmyalloc.so` to interpose `FlatTickOrderBook`'s internal `SlabPool` and level arrays as well
+`Poller` automatically selects **`epoll`** on Linux and **`WSAPoll`** on Windows, and `UdpSocket::recv_batch()` selects **`recvmmsg()`** on Linux and a bounded `recv()` loop on Windows. For peak Linux throughput and tail latency, run `bash scripts/bench_linux.sh`, which configures `recvmmsg()` + `--busy-poll-us 50` (`SO_BUSY_POLL`), collects `perf stat` counters, and compares `glibc` vs `LD_PRELOAD=third_party/custom-memory-allocator/build/libmyalloc.so` (add `isolcpus` and size `SO_RCVBUF` against `net.core.rmem_max` for production-like tail latency).

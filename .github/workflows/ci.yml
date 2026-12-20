@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - { name: gcc,   cc: gcc,   cxx: g++ }
+          - { name: clang, cc: clang, cxx: clang++ }
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Attempt optional submodule checkout (succeeds when sibling repos are public)
+        id: submodules
+        continue-on-error: true
+        run: git submodule update --init --recursive --depth 1
+
+      - name: Check core targets (C++23, strict -Werror, epoll + recvmmsg + SO_BUSY_POLL)
+        run: |
+          make -j"$(nproc)" CC="${{ matrix.compiler.cc }}" CXX="${{ matrix.compiler.cxx }}" STD=c++23 \
+            build/test_feed build/replay_driver build/pipeline_demo build/bench_feed
+          ./build/test_feed
+          ./build/replay_driver --messages 50000 --msgs-per-packet 10 --verify-expected 0xdf1d148553322a33
+          ./build/replay_driver --messages 50000 --msgs-per-packet 10 --drop-every 500
+          ./build/pipeline_demo --messages 20000 --ab --drop-a 100 --drop-b 200 --reorder-every 50 --dup-every 75 --recovery-grace-ms 2
+
+      - name: Build & verify C++20 fallback (__builtin_bswap*)
+        run: |
+          make clean
+          make -j"$(nproc)" CC="${{ matrix.compiler.cc }}" CXX="${{ matrix.compiler.cxx }}" STD=c++20 \
+            build/test_feed build/replay_driver build/pipeline_demo
+          ./build/test_feed
+
+      - name: Run UBSan on test_feed and ASan+UBSan on replay/pipeline demos
+        run: |
+          make clean
+          make -j"$(nproc)" CC="${{ matrix.compiler.cc }}" CXX="${{ matrix.compiler.cxx }}" \
+            OPT="-O1 -g -fsanitize=undefined -fno-omit-frame-pointer" build/test_feed
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./build/test_feed
+          make clean
+          make -j"$(nproc)" CC="${{ matrix.compiler.cc }}" CXX="${{ matrix.compiler.cxx }}" \
+            OPT="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            build/replay_driver build/pipeline_demo
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./build/replay_driver --messages 10000 --msgs-per-packet 10
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./build/pipeline_demo --messages 10000 --ab --drop-a 100 --drop-b 200 --reorder-every 50
+
+      - name: Build & test full 4-repo stack (when submodules are available)
+        if: steps.submodules.outcome == 'success'
+        run: |
+          make clean
+          make -j"$(nproc)" CC="${{ matrix.compiler.cc }}" CXX="${{ matrix.compiler.cxx }}" all
+          ./build/test_full_stack
+          ./build/full_stack_demo --mode consistent --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
+          ./build/full_stack_demo --mode match --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100

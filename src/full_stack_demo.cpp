@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "consistent_tick_generator.hpp"
 #include "feed/ab_arbitrator.hpp"
 #include "feed/checksum.hpp"
 #include "feed/lob_adapter.hpp"
@@ -30,10 +31,26 @@
 
 namespace {
 
+enum class GenMode : uint8_t {
+    ConsistentL3 = 0,     // Exchange-consistent ITCH L3 (all 6 types, rejected=0, snapshot parity)
+    ConsistentMatch = 1,  // Crossing order-entry flow (real FIFO trades, rejected=0, snapshot parity)
+    Legacy = 2,           // Original 8-symbol TickGenerator (golden checksum 0xdf1d148553322a33)
+};
+
+const char* gen_mode_name(GenMode m) noexcept {
+    switch (m) {
+        case GenMode::ConsistentL3: return "consistent-l3";
+        case GenMode::ConsistentMatch: return "consistent-match";
+        case GenMode::Legacy: return "legacy";
+    }
+    return "unknown";
+}
+
 struct Config {
     uint64_t messages = 50000;
     uint16_t msgs_per_packet = 10;
     uint64_t seed = 0xC0FFEE42ULL;
+    GenMode mode = GenMode::ConsistentL3;
     uint16_t target_locate = 1;  // 1 = AAPL, 0 = all symbols
     bool multicast = false;
     std::string group_a = "239.255.10.1";
@@ -48,6 +65,8 @@ struct Config {
     uint64_t dup_every = 100;
     uint64_t reorder_every = 80;
     uint64_t heartbeat_every = 500;
+    std::size_t batch_size = 32;
+    int busy_poll_us = 0;
     std::string session = "ITCHSTACK1";
 };
 
@@ -63,11 +82,14 @@ bool parse_u64(const char* s, uint64_t& out) noexcept {
 void print_usage(const char* prog) {
     std::printf(
         "Usage: %s [options]\n"
+        "  --mode M               consistent | match | legacy (default: consistent)\n"
         "  --messages N           Total ITCH messages to replay (default: 50000)\n"
         "  --msgs-per-packet K    Max messages per UDP packet (default: 10)\n"
         "  --locate L             Target stock_locate for book (1=AAPL, 0=all; default: 1)\n"
         "  --multicast            Use UDP multicast (TTL=1, loop=1)\n"
         "  --no-ab                Single feed leg only\n"
+        "  --batch-size B         Max datagrams per recv_batch/recvmmsg call (1..64, default: 32)\n"
+        "  --busy-poll-us U       Request Linux SO_BUSY_POLL microseconds (default: 0 = off)\n"
         "  --drop-a D             Drop every D-th packet on Feed A (default: 200)\n"
         "  --drop-b D             Drop every D-th packet on Feed B (default: 400)\n"
         "  --dup-every U          Duplicate every U-th packet (default: 100)\n"
@@ -89,6 +111,17 @@ bool parse_args(int argc, char** argv, Config& cfg) {
         if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             std::exit(0);
+        } else if (arg == "--mode") {
+            const char* v = need("--mode");
+            if (!v) return false;
+            const std::string_view m(v);
+            if (m == "consistent") cfg.mode = GenMode::ConsistentL3;
+            else if (m == "match") cfg.mode = GenMode::ConsistentMatch;
+            else if (m == "legacy") cfg.mode = GenMode::Legacy;
+            else {
+                std::fprintf(stderr, "Unknown --mode '%s'\n", v);
+                return false;
+            }
         } else if (arg == "--messages") {
             const char* v = need("--messages");
             if (!v || !parse_u64(v, cfg.messages) || cfg.messages == 0) return false;
@@ -106,6 +139,18 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             cfg.multicast = true;
         } else if (arg == "--no-ab") {
             cfg.ab = false;
+        } else if (arg == "--batch-size") {
+            const char* v = need("--batch-size");
+            uint64_t tmp = 0;
+            if (!v || !parse_u64(v, tmp) || tmp == 0 || tmp > feed::net::UdpSocket::kMaxBatchSize) {
+                return false;
+            }
+            cfg.batch_size = static_cast<std::size_t>(tmp);
+        } else if (arg == "--busy-poll-us") {
+            const char* v = need("--busy-poll-us");
+            uint64_t tmp = 0;
+            if (!v || !parse_u64(v, tmp) || tmp > 1000000) return false;
+            cfg.busy_poll_us = static_cast<int>(tmp);
         } else if (arg == "--drop-a") {
             const char* v = need("--drop-a");
             if (!v || !parse_u64(v, cfg.drop_a)) return false;
@@ -143,6 +188,8 @@ struct TxSummary {
     uint64_t data_packets{0};
     uint64_t msgs_built{0};
     uint64_t ref_stream_checksum{0};
+    uint64_t ref_trades{0};
+    uint64_t ref_traded_qty{0};
     uint64_t sent_a{0};
     uint64_t sent_b{0};
     uint64_t drop_a{0};
@@ -160,10 +207,95 @@ constexpr std::size_t kRingCapacity = 16384;
 constexpr std::size_t kReorderWindow = 32768;
 constexpr std::size_t kBookTicks = 65536;
 constexpr lob::Price  kBookBasePrice = 0;  // Covers $0.00..$655.35 in cents.
-constexpr uint64_t    kShutdownSeq = std::numeric_limits<uint64_t>::max();
+constexpr std::size_t kDatagramStride = 2048;
+
+constexpr uint64_t kShutdownSeq = std::numeric_limits<uint64_t>::max();
+// Bit 63 marks messages delivered via ReorderBuffer drain or TCP recovery so the
+// engine thread separates steady-state wire->book latency from recovery bursts.
+constexpr uint64_t kRecoveredFlagBit = uint64_t{1} << 63;
 
 using OrderRing = lfq::SpscSeqRingBuffer<lob::WireOrderMsg, kRingCapacity>;
 using OrderBook = lob::FlatTickOrderBook<kBookTicks>;
+
+struct ParityResult {
+    bool ok{true};
+    std::string reason{};
+};
+
+ParityResult compare_snapshots(const feed::sim::RefBookSnapshot& ref,
+                               const lob::BookSnapshot& actual) {
+    if (ref.total_orders != actual.total_orders) {
+        return {false, "total_orders mismatch"};
+    }
+    if (ref.bid_total_qty != actual.bid_total_qty || ref.ask_total_qty != actual.ask_total_qty) {
+        return {false, "side total_qty mismatch"};
+    }
+    auto check_levels = [&](const std::vector<feed::sim::RefLevel>& rlvls,
+                            const std::vector<lob::LevelSnapshot>& alvls,
+                            const char* side_name) -> ParityResult {
+        if (rlvls.size() != alvls.size()) {
+            return {false, std::string(side_name) + " level count mismatch"};
+        }
+        for (std::size_t i = 0; i < rlvls.size(); ++i) {
+            if (rlvls[i].price_ticks != alvls[i].price ||
+                rlvls[i].total_qty != alvls[i].total_qty ||
+                rlvls[i].orders.size() != alvls[i].orders.size()) {
+                return {false, std::string(side_name) + " level summary mismatch"};
+            }
+            for (std::size_t j = 0; j < rlvls[i].orders.size(); ++j) {
+                const auto& ro = rlvls[i].orders[j];
+                const auto& ao = alvls[i].orders[j];
+                const lob::Side expected_side =
+                    (ro.side == feed::Side::Buy) ? lob::Side::Buy : lob::Side::Sell;
+                if (ro.order_id != ao.id || ro.price_ticks != ao.price ||
+                    ro.qty != ao.qty || expected_side != ao.side) {
+                    return {false, std::string(side_name) + " FIFO order mismatch"};
+                }
+            }
+        }
+        return {true, {}};
+    };
+    if (auto r = check_levels(ref.bids, actual.bids, "BID"); !r.ok) return r;
+    if (auto r = check_levels(ref.asks, actual.asks, "ASK"); !r.ok) return r;
+    return {true, {}};
+}
+
+struct LatencySummary {
+    std::size_t count{0};
+    uint64_t p50{0};
+    uint64_t p99{0};
+    uint64_t p999{0};
+    uint64_t max{0};
+};
+
+LatencySummary summarize_cycles(std::vector<uint64_t>& samples) {
+    LatencySummary s{};
+    s.count = samples.size();
+    if (samples.empty()) return s;
+    std::sort(samples.begin(), samples.end());
+    auto at = [&](double q) -> uint64_t {
+        return samples[static_cast<std::size_t>(q * static_cast<double>(samples.size() - 1))];
+    };
+    s.p50 = at(0.50);
+    s.p99 = at(0.99);
+    s.p999 = at(0.999);
+    s.max = samples.back();
+    return s;
+}
+
+void print_latency_row(const char* label, const LatencySummary& s, double ghz) {
+    if (s.count == 0) {
+        std::printf("%-24s: (0 samples)\n", label);
+        return;
+    }
+    std::printf("%-24s: n=%zu | p50=%" PRIu64 " cyc (%.1f ns) | p99=%" PRIu64
+                " cyc (%.1f ns) | p99.9=%" PRIu64 " cyc (%.1f ns) | max=%" PRIu64 " cyc (%.1f ns)\n",
+                label, s.count,
+                s.p50, static_cast<double>(s.p50) / ghz,
+                s.p99, static_cast<double>(s.p99) / ghz,
+                s.p999, static_cast<double>(s.p999) / ghz,
+                s.max, static_cast<double>(s.max) / ghz);
+}
 
 }  // namespace
 
@@ -191,7 +323,8 @@ int main(int argc, char** argv) {
     auto ring = feed::mem::make_myalloc_unique<OrderRing>();
     auto book = feed::mem::make_myalloc_unique<OrderBook>(kBookBasePrice, 262144);
     auto adapter = feed::mem::make_myalloc_unique<feed::integration::ItchToLobAdapter>(
-        static_cast<std::size_t>(cfg.messages + 16), cfg.target_locate, 100u, kBookBasePrice);
+        static_cast<std::size_t>(cfg.messages * 2 + 64),
+        cfg.target_locate, 100u, kBookBasePrice);
     book->prefault();
 
     feed::recovery::ReplayStore replay_store(static_cast<std::size_t>(cfg.messages));
@@ -213,6 +346,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Feed A multicast join failed (%d)\n", rx_a.last_error());
         return 1;
     }
+    bool busy_poll_active = false;
+    if (cfg.busy_poll_us > 0) {
+        busy_poll_active = rx_a.set_busy_poll(cfg.busy_poll_us);
+    }
+
     if (cfg.ab) {
         if (!rx_b.open_receiver(bind_ip, cfg.port_b, true, true, kSockBuf)) {
             std::fprintf(stderr, "Failed to bind Feed B (%d)\n", rx_b.last_error());
@@ -221,6 +359,9 @@ int main(int argc, char** argv) {
         if (cfg.multicast && !rx_b.join_multicast(cfg.group_b, cfg.mcast_iface)) {
             std::fprintf(stderr, "Feed B multicast join failed (%d)\n", rx_b.last_error());
             return 1;
+        }
+        if (cfg.busy_poll_us > 0) {
+            (void)rx_b.set_busy_poll(cfg.busy_poll_us);
         }
     }
 
@@ -271,8 +412,10 @@ int main(int argc, char** argv) {
     lob::CountingSink exec_sink;
     uint64_t lob_cmds_processed = 0;
     bool engine_pinned = false;
-    std::vector<uint64_t> handoff_cycles;
-    handoff_cycles.reserve(static_cast<std::size_t>(cfg.messages + 1024));
+    std::vector<uint64_t> steady_wire_to_book_cycles;
+    std::vector<uint64_t> recovered_ring_to_book_cycles;
+    steady_wire_to_book_cycles.reserve(static_cast<std::size_t>(cfg.messages * 2 + 1024));
+    recovered_ring_to_book_cycles.reserve(static_cast<std::size_t>(cfg.messages * 2 + 1024));
 
     std::thread engine_thread([&]() {
         engine_pinned = lfq::pin_current_thread(engine_core);
@@ -285,7 +428,11 @@ int main(int argc, char** argv) {
             book->process(msg.cmd, exec_sink);
             const uint64_t done_tsc = lfq::rdtsc_end();
             if (done_tsc >= msg.enqueue_tsc) {
-                handoff_cycles.push_back(done_tsc - msg.enqueue_tsc);
+                if ((msg.seq & kRecoveredFlagBit) != 0) {
+                    recovered_ring_to_book_cycles.push_back(done_tsc - msg.enqueue_tsc);
+                } else {
+                    steady_wire_to_book_cycles.push_back(done_tsc - msg.enqueue_tsc);
+                }
             }
             ++lob_cmds_processed;
         }
@@ -301,11 +448,11 @@ int main(int argc, char** argv) {
 
     // Publisher / multicast broadcaster thread.
     TxSummary tx_sum;
+    feed::sim::RefBookSnapshot ref_snapshot{};
     std::atomic<bool> tx_done{false};
     const auto wall_start = std::chrono::steady_clock::now();
 
     std::thread pub_thread([&]() {
-        feed::sim::TickGenerator gen(cfg.messages, cfg.seed);
         feed::wire::PacketBuilder builder(session);
         feed::Fnv1a64 ref_stream;
         uint64_t next_seq = 1;
@@ -339,48 +486,67 @@ int main(int argc, char** argv) {
             }
         };
 
-        while (gen.has_next()) {
-            builder.reset(next_seq);
-            uint16_t packed = 0;
-            while (packed < cfg.msgs_per_packet && gen.has_next()) {
-                const feed::OrderCommand cmd = gen.next();
-                if (!builder.can_append(cmd.kind) || !builder.append(cmd)) {
-                    break;
+        auto pump_stream = [&](auto& gen) {
+            while (gen.has_next()) {
+                builder.reset(next_seq);
+                uint16_t packed = 0;
+                while (packed < cfg.msgs_per_packet && gen.has_next()) {
+                    const feed::OrderCommand cmd = gen.next();
+                    if (!builder.can_append(cmd.kind) || !builder.append(cmd)) {
+                        break;
+                    }
+                    (void)replay_store.record_command(cmd);
+                    ref_stream.update_command(cmd);
+                    ++packed;
+                    ++next_seq;
+                    ++tx_sum.msgs_built;
                 }
-                (void)replay_store.record_command(cmd);
-                ref_stream.update_command(cmd);
-                ++packed;
-                ++next_seq;
-                ++tx_sum.msgs_built;
-            }
-            const std::size_t len = builder.finalize();
-            ++tx_sum.data_packets;
+                const std::size_t len = builder.finalize();
+                ++tx_sum.data_packets;
 
-            StoredPacket cur{};
-            std::memcpy(cur.bytes.data(), builder.data(), len);
-            cur.len = len;
+                StoredPacket cur{};
+                std::memcpy(cur.bytes.data(), builder.data(), len);
+                cur.len = len;
 
-            if (cfg.reorder_every > 0 && has_delayed) {
-                emit_pkt(cur, tx_sum.data_packets);
-                emit_pkt(delayed, tx_sum.data_packets - 1);
-                has_delayed = false;
-            } else if (cfg.reorder_every > 0 &&
-                       (tx_sum.data_packets % cfg.reorder_every) == 0 &&
-                       gen.has_next()) {
-                delayed = cur;
-                has_delayed = true;
-            } else {
-                emit_pkt(cur, tx_sum.data_packets);
-            }
+                if (cfg.reorder_every > 0 && has_delayed) {
+                    emit_pkt(cur, tx_sum.data_packets);
+                    emit_pkt(delayed, tx_sum.data_packets - 1);
+                    has_delayed = false;
+                } else if (cfg.reorder_every > 0 &&
+                           (tx_sum.data_packets % cfg.reorder_every) == 0 &&
+                           gen.has_next()) {
+                    delayed = cur;
+                    has_delayed = true;
+                } else {
+                    emit_pkt(cur, tx_sum.data_packets);
+                }
 
-            if (cfg.heartbeat_every > 0 &&
-                (tx_sum.data_packets % cfg.heartbeat_every) == 0 &&
-                !has_delayed) {
-                const std::size_t hb_len = builder.finalize_heartbeat(next_seq);
-                (void)tx_a.send(builder.data(), hb_len);
-                if (cfg.ab) (void)tx_b.send(builder.data(), hb_len);
+                if (cfg.heartbeat_every > 0 &&
+                    (tx_sum.data_packets % cfg.heartbeat_every) == 0 &&
+                    !has_delayed) {
+                    const std::size_t hb_len = builder.finalize_heartbeat(next_seq);
+                    (void)tx_a.send(builder.data(), hb_len);
+                    if (cfg.ab) (void)tx_b.send(builder.data(), hb_len);
+                }
             }
+        };
+
+        if (cfg.mode == GenMode::Legacy) {
+            feed::sim::TickGenerator gen(cfg.messages, cfg.seed);
+            pump_stream(gen);
+        } else {
+            const auto cmode = (cfg.mode == GenMode::ConsistentMatch)
+                ? feed::sim::ConsistentMode::CrossingMatch
+                : feed::sim::ConsistentMode::ExchangeL3;
+            feed::sim::ConsistentTickGenerator gen(
+                cfg.messages, cmode, cfg.seed,
+                cfg.target_locate == 0 ? uint16_t{1} : cfg.target_locate, "AAPL");
+            pump_stream(gen);
+            ref_snapshot = gen.reference_book().snapshot();
+            tx_sum.ref_trades = gen.reference_book().trade_count();
+            tx_sum.ref_traded_qty = gen.reference_book().traded_qty();
         }
+
         if (has_delayed) {
             emit_pkt(delayed, tx_sum.data_packets);
         }
@@ -400,14 +566,27 @@ int main(int argc, char** argv) {
     feed::Fnv1a64 ordered_stream;
     uint64_t ordered_count = 0;
     uint64_t lob_cmds_pushed = 0;
-    std::array<std::byte, 2048> rx_buf{};
+    uint64_t batch_calls = 0;
+    uint64_t batch_datagrams = 0;
+    uint64_t current_wire_rx_tsc = 0;
+    bool current_from_recovery = false;
+
+    auto rx_slab = feed::mem::MyAllocBuffer<std::byte>(
+        feed::net::UdpSocket::kMaxBatchSize * kDatagramStride);
+    std::array<std::size_t, feed::net::UdpSocket::kMaxBatchSize> rx_lens{};
     std::array<feed::net::ReadyEvent, 4> ready{};
 
     auto push_to_book = [&](const lob::OrderCommand& lcmd) noexcept {
         lob::WireOrderMsg wire_msg{};
         wire_msg.cmd = lcmd;
-        wire_msg.seq = lob_cmds_pushed + 1;
-        wire_msg.enqueue_tsc = lfq::rdtsc_start();
+        const uint64_t seq = lob_cmds_pushed + 1;
+        if (current_from_recovery) {
+            wire_msg.seq = seq | kRecoveredFlagBit;
+            wire_msg.enqueue_tsc = lfq::rdtsc_start();
+        } else {
+            wire_msg.seq = seq;
+            wire_msg.enqueue_tsc = current_wire_rx_tsc;
+        }
         ring->push_spin(wire_msg);
         ++lob_cmds_pushed;
     };
@@ -419,7 +598,14 @@ int main(int argc, char** argv) {
     };
 
     auto submit_cmd = [&](const feed::OrderCommand& cmd) noexcept {
+        const bool was_empty = reorder->empty();
+        const bool is_direct = (cmd.seq_num == reorder->next_deliver_seq()) && was_empty;
+        const bool saved_recovery = current_from_recovery;
+        if (!is_direct) {
+            current_from_recovery = true;
+        }
         (void)reorder->submit(cmd, emit_ordered);
+        current_from_recovery = saved_recovery;
     };
 
     auto first_gap_seen = std::chrono::steady_clock::now();
@@ -467,9 +653,23 @@ int main(int argc, char** argv) {
 
     auto drain_udp = [&](const feed::net::UdpSocket& sock, feed::FeedLeg leg) {
         while (true) {
-            const auto io = sock.recv(rx_buf.data(), rx_buf.size());
-            if (io.status != feed::net::IoStatus::Ok) break;
-            (void)arb.process(leg, rx_buf.data(), io.bytes, submit_cmd);
+            const auto br = sock.recv_batch(
+                rx_slab.data(), kDatagramStride, cfg.batch_size, rx_lens);
+            if (br.status != feed::net::IoStatus::Ok || br.count == 0) {
+                break;
+            }
+            const uint64_t rx_tsc = lfq::rdtsc_start();
+            ++batch_calls;
+            batch_datagrams += br.count;
+            current_from_recovery = false;
+            current_wire_rx_tsc = rx_tsc;
+            for (std::size_t i = 0; i < br.count; ++i) {
+                (void)arb.process(leg, rx_slab.data() + i * kDatagramStride,
+                                  rx_lens[i], submit_cmd);
+            }
+            if (br.count < cfg.batch_size) {
+                break;
+            }
         }
     };
 
@@ -488,11 +688,13 @@ int main(int argc, char** argv) {
                 drain_udp(rx_b, feed::FeedLeg::B);
                 idle_armed = false;
             } else if (ev.tag == kTagTcp) {
+                current_from_recovery = true;
                 tcp_client.poll_step(
                     ev.events,
                     [&](uint64_t seq, const std::byte* msg, std::size_t len) noexcept {
                         (void)arb.handler().process_recovered_message(seq, msg, len, submit_cmd);
                     });
+                current_from_recovery = false;
                 idle_armed = false;
             }
         }
@@ -534,33 +736,50 @@ int main(int argc, char** argv) {
     const auto myalloc_stats = feed::mem::query_myalloc_stats();
     const int myalloc_verify = my_alloc_verify_heap();
 
+    const auto& la = arb.stats(feed::FeedLeg::A);
+    const auto& lb = arb.stats(feed::FeedLeg::B);
+    const auto& cs = tcp_client.stats();
+    const auto& as = adapter->stats();
+
     const bool stream_match = (ordered_stream.value() == tx_sum.ref_stream_checksum);
+    ParityResult parity{true, {}};
+    bool trades_match = true;
+    bool zero_rejects_ok = true;
+    if (cfg.mode != GenMode::Legacy) {
+        parity = compare_snapshots(ref_snapshot, book->snapshot());
+        zero_rejects_ok = (exec_sink.rejected == 0) && (as.untracked_refs == 0);
+        if (cfg.mode == GenMode::ConsistentMatch) {
+            trades_match = (exec_sink.trades == tx_sum.ref_trades) &&
+                           (exec_sink.traded_qty == tx_sum.ref_traded_qty);
+        }
+    }
+
     const bool ok = stream_match &&
                     (ordered_count == tx_sum.msgs_built) &&
                     (lob_cmds_processed == lob_cmds_pushed) &&
                     !arb.tracker().has_gaps() &&
                     reorder->empty() &&
                     inv.ok &&
+                    parity.ok &&
+                    trades_match &&
+                    zero_rejects_ok &&
                     (myalloc_verify == 0);
 
-    std::sort(handoff_cycles.begin(), handoff_cycles.end());
-    auto pct = [&](double q) -> uint64_t {
-        if (handoff_cycles.empty()) return 0;
-        const std::size_t idx =
-            static_cast<std::size_t>(q * static_cast<double>(handoff_cycles.size() - 1));
-        return handoff_cycles[idx];
-    };
-
-    const auto& la = arb.stats(feed::FeedLeg::A);
-    const auto& lb = arb.stats(feed::FeedLeg::B);
-    const auto& cs = tcp_client.stats();
-    const auto& as = adapter->stats();
+    const auto steady_lat = summarize_cycles(steady_wire_to_book_cycles);
+    const auto recov_lat = summarize_cycles(recovered_ring_to_book_cycles);
+    const double avg_batch = batch_calls > 0
+        ? static_cast<double>(batch_datagrams) / static_cast<double>(batch_calls)
+        : 0.0;
 
     std::printf("=== End-to-End 4-Repo Trading Pipeline Report ===\n");
-    std::printf("Stack             : myalloc + SpscSeqRingBuffer + FlatTickOrderBook + FeedHandler\n");
-    std::printf("Transport         : %s | Poller=%s | A/B=%s | locate=%u\n",
+    std::printf("Mode / Stack      : mode=%s | myalloc + SpscSeqRingBuffer + FlatTickOrderBook + FeedHandler\n",
+                gen_mode_name(cfg.mode));
+    std::printf("Transport         : %s | Poller=%s | Batch=%s (size=%zu, avg=%.2f) | SO_BUSY_POLL=%s\n",
                 cfg.multicast ? "UDP Multicast" : "UDP Loopback Unicast",
-                feed::net::Poller::backend_name(), cfg.ab ? "ON" : "OFF", cfg.target_locate);
+                feed::net::Poller::backend_name(),
+                feed::net::UdpSocket::recv_batch_backend_name(),
+                cfg.batch_size, avg_batch,
+                cfg.busy_poll_us == 0 ? "off" : (busy_poll_active ? "enabled" : "unsupported"));
     std::printf("Core Pinning      : feed_core=%d (%s) | engine_core=%d (%s) | TSC=%.3f GHz\n",
                 feed_core, feed_pinned ? "pinned" : "unpinned",
                 engine_core, engine_pinned ? "pinned" : "unpinned", tsc_ghz);
@@ -592,16 +811,22 @@ int main(int argc, char** argv) {
     if (!inv.ok) {
         std::printf("  Invariant err   : %s\n", inv.message.c_str());
     }
+    if (cfg.mode != GenMode::Legacy) {
+        std::printf("Ref Book Parity   : snapshot=[%s]", parity.ok ? "MATCH" : "MISMATCH");
+        if (!parity.ok) std::printf(" (%s)", parity.reason.c_str());
+        if (cfg.mode == GenMode::ConsistentMatch) {
+            std::printf(" | trades ref=%" PRIu64 "/%" PRIu64 " actual=%" PRIu64 "/%" PRIu64 " [%s]",
+                        tx_sum.ref_trades, tx_sum.ref_traded_qty,
+                        exec_sink.trades, exec_sink.traded_qty,
+                        trades_match ? "MATCH" : "MISMATCH");
+        }
+        std::printf("\n");
+    }
     std::printf("Top of Book       : bid=%s%" PRId64 " (%" PRIu64 ") | ask=%s%" PRId64 " (%" PRIu64 ")\n",
                 tob.has_bid ? "" : "none(", tob.has_bid ? tob.best_bid : 0, tob.bid_qty,
                 tob.has_ask ? "" : "none(", tob.has_ask ? tob.best_ask : 0, tob.ask_qty);
-    std::printf("Ring+Book Latency : p50=%" PRIu64 " cyc (%.1f ns) | p99=%" PRIu64
-                " cyc (%.1f ns) | p99.9=%" PRIu64 " cyc (%.1f ns) | max=%" PRIu64 " cyc (%.1f ns)\n",
-                pct(0.50), static_cast<double>(pct(0.50)) / tsc_ghz,
-                pct(0.99), static_cast<double>(pct(0.99)) / tsc_ghz,
-                pct(0.999), static_cast<double>(pct(0.999)) / tsc_ghz,
-                handoff_cycles.empty() ? 0ULL : handoff_cycles.back(),
-                handoff_cycles.empty() ? 0.0 : static_cast<double>(handoff_cycles.back()) / tsc_ghz);
+    print_latency_row("Steady Wire->Book", steady_lat, tsc_ghz);
+    print_latency_row("Recov/Buf Ring->Book", recov_lat, tsc_ghz);
     std::printf("myalloc Telemetry : allocs=%" PRIu64 " frees=%" PRIu64
                 " direct_mmap=%" PRIu64 " os_mapped=%" PRIu64 " B peak=%" PRIu64
                 " B | verify_heap=[%s]\n",
