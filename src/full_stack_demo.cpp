@@ -785,25 +785,21 @@ int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_co
     auto idle_since = std::chrono::steady_clock::now();
     bool idle_armed = false;
     uint64_t spin = 0;
-    const auto hard_deadline = wall_start + std::chrono::seconds(5);
+    const auto hard_deadline = wall_start + std::chrono::seconds(15);
 
     while (std::chrono::steady_clock::now() < hard_deadline) {
         bool did_work = false;
         if (drain_udp(rx_a, feed::FeedLeg::A)) did_work = true;
         if (cfg.ab && drain_udp(rx_b, feed::FeedLeg::B)) did_work = true;
 
+        // Avoid starving TcpRecoveryServer / publisher on low-core hosts while gaps are open.
+        const bool recovering = tcp_client.busy() || arb.tracker().has_gaps();
         if (did_work) {
             spin = 0;
             idle_armed = false;
-        } else if (cfg.busy_spin_iters > 0 && spin < cfg.busy_spin_iters) {
+        } else if (!recovering && cfg.busy_spin_iters > 0 && spin < cfg.busy_spin_iters) {
             ++spin;
             lfq::cpu_relax();
-            if ((spin & 63u) == 0u && tcp_client.busy()) {
-                if (dispatch_poll(0)) {
-                    spin = 0;
-                    idle_armed = false;
-                }
-            }
         } else {
             if (dispatch_poll(1)) {
                 idle_armed = false;
@@ -823,7 +819,7 @@ int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_co
                 idle_since = std::chrono::steady_clock::now();
                 idle_armed = true;
             } else if (std::chrono::steady_clock::now() - idle_since >
-                       std::chrono::milliseconds(500)) {
+                       std::chrono::milliseconds(2000)) {
                 break;
             }
         }
@@ -956,6 +952,16 @@ int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_co
                 myalloc_stats.direct_mmap_allocs, myalloc_stats.os_mapped_bytes,
                 myalloc_stats.peak_os_mapped_bytes, myalloc_verify == 0 ? "PASS" : "FAIL");
     std::printf("Result            : %s\n", ok ? "PASS" : "FAIL");
+    if (!ok) {
+        std::printf("Failure flags     : stream_match=%d ordered=%" PRIu64 "/%" PRIu64
+                    " lob=%" PRIu64 "/%" PRIu64 " has_gaps=%d reorder_empty=%d"
+                    " inv=%d parity=%d trades=%d zero_rej=%d myalloc=%d\n",
+                    stream_match ? 1 : 0, ordered_count, tx_sum.msgs_built,
+                    lob_cmds_processed, lob_cmds_pushed,
+                    arb.tracker().has_gaps() ? 1 : 0, reorder->empty() ? 1 : 0,
+                    inv.ok ? 1 : 0, parity.ok ? 1 : 0, trades_match ? 1 : 0,
+                    zero_rejects_ok ? 1 : 0, myalloc_verify);
+    }
     return ok ? 0 : 1;
 }
 

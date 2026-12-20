@@ -62,5 +62,6 @@ jobs:
           make clean
           make -j"$(nproc)" CC="${{ matrix.compiler.cc }}" CXX="${{ matrix.compiler.cxx }}" all
           ./build/test_full_stack
-          ./build/full_stack_demo --mode consistent --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
-          ./build/full_stack_demo --mode match --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
+          ./build/full_stack_demo --mode consistent --busy-spin-iters 0 --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
+          ./build/full_stack_demo --mode match --busy-spin-iters 0 --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
+          ./build/full_stack_demo --mode consistent --ring batched --map direct --busy-spin-iters 0 --messages 20000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
