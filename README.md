@@ -80,7 +80,7 @@ flowchart LR
 - `src/replay_driver.cpp` — Milestone 1 loopback UDP replay CLI with optional simulated packet drop, duplication, reordering, heartbeats, and checksum verification.
 - `src/pipeline_demo.cpp` — Milestone 2 end-to-end publisher/multicast broadcaster + TCP recovery server + `Poller` receiver with optional A/B arbitration, grace timer, and `ReorderBuffer`.
 - `src/bench_feed.cpp` — Serialized `rdtsc`/`rdtscp` parse-only latency benchmark (cycles + ns) and loopback UDP throughput benchmark.
-- `tests/test_feed.cpp` — 12 self-contained unit & integration tests (zero-alloc `operator new` guard, Python-verified golden checksum, fragmented recovery framing, `ReorderBuffer`, `AbArbitrator`, end-to-end TCP recovery + error codes, and real UDP multicast loopback).
+- `tests/test_feed.cpp` — 13 self-contained unit & integration tests (zero-alloc `operator new` guard, Python-verified golden checksum, fragmented recovery framing, `ReorderBuffer`, `AbArbitrator`, end-to-end TCP recovery + error codes, real UDP multicast loopback, and a 200-trial / 80,967-msg randomized drop/dup/reorder/partial-overlap/heartbeat fuzz test with 0 heap allocations).
 
 ## Wire Protocol
 
@@ -109,7 +109,7 @@ Windows (MSYS2 `g++` / `mingw32-make`) or Linux (`make`):
 
 ```bash
 mingw32-make -j4 all          # or: make -j4 all  (STD=c++20 also supported)
-./build/test_feed             # 12 unit + zero-alloc + TCP recovery + multicast tests
+./build/test_feed             # 13 unit + zero-alloc + TCP recovery + multicast + fuzz tests
 ./build/replay_driver --messages 50000 --msgs-per-packet 10 --verify-expected 0xdf1d148553322a33
 ./build/replay_driver --messages 50000 --msgs-per-packet 10 --drop-every 500
 ./build/replay_driver --messages 50000 --msgs-per-packet 10 --dup-every 100
@@ -125,6 +125,11 @@ mingw32-make -j4 all          # or: make -j4 all  (STD=c++20 also supported)
 ./build/full_stack_demo --mode consistent --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
 ./build/full_stack_demo --mode match --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
 ./build/full_stack_demo --mode consistent --messages 50000 --multicast --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
+
+# Ring / OrderMap / busy-spin ablations (lossless steady-state)
+./build/full_stack_demo --mode consistent --ring spsc-seq --map direct --busy-spin-iters 2000 --drop-a 0 --drop-b 0 --dup-every 0 --reorder-every 0
+./build/full_stack_demo --mode consistent --ring batched  --map swiss  --busy-spin-iters 2000 --drop-a 0 --drop-b 0 --dup-every 0 --reorder-every 0
+./build/full_stack_demo --mode consistent --ring spsc-seq --map swiss  --busy-spin-iters 2000 --no-hot-checksum --drop-a 0 --drop-b 0 --dup-every 0 --reorder-every 0
 
 # Linux fast-path benchmark (epoll + recvmmsg + SO_BUSY_POLL + perf + LD_PRELOAD=libmyalloc.so)
 bash scripts/bench_linux.sh
@@ -176,11 +181,25 @@ Wired pipeline: `udp-binary-feed-handler` + `custom-memory-allocator` (`myalloc`
   - `55,961` LOB cmds (`adds=22574`, `cancels=5385`, `mods=4447`, `replaces=8539`, `execs=6477`, `prints=2575`)
   - **`filtered=0`, `untracked=0`, `rejected=0`**, `active=13593`, `bid=18361 (714800) | ask=18362 (442500)`
   - `Ordered FNV-1a 64`: **`0x6341a95900131135` [MATCH]** · `validate_invariants()` **[PASS]** · **`Ref Book Parity: snapshot=[MATCH]`** (exact FIFO order-for-order equality against independent `ReferenceBook`)
-  - `SwissOrderMap Mem`: `book=8,912,912 B` | `adapter=2,228,240 B` | `hdr_hist=18,992 B` · `myalloc`: `7` live 64B-aligned `direct_mmap` allocations (`4,530,176 B`), **`verify_heap=[PASS]`**
+  - `OrderMap Memory`: tightening `--max-live-orders` from `262144` → `32768` cut `book` `SwissOrderMap` **8.0×** (`8,912,912 B` → `1,114,128 B`), `adapter` map **2.0×** (`2,228,240 B` → `1,114,128 B`), and `myalloc` mapped bytes **30%** (`4,530,176 B` → `3,190,784 B`), **`verify_heap=[PASS]`**
 - **`--mode match` (Crossing order-entry mode):**
   - `58,497` LOB cmds (`adds=30814`, `cancels=10683`, `replaces=8500`)
   - **`filtered=0`, `untracked=0`, `rejected=0`**, `active=54`, `bid=18792 (1300) | ask=18793 (100)`
   - `Ordered FNV-1a 64`: **`0x6e995c7d23d795fb` [MATCH]** · **`trades=18210 / traded_qty=5647300 [MATCH]`** · **`Ref Book Parity: snapshot=[MATCH]`** · `validate_invariants()` **[PASS]**
+
+#### Ablation Matrix (`50,000` ITCH msgs, `consistent-l3`, lossless, `--max-live-orders 32768`, Windows desktop)
+
+| Config (`ring` / `map` / `spin` / `csum`) | `book` Map Mem | Elapsed | `Steady Wire->Book` p50 | Mean | p99 |
+|---|---:|---:|---:|---:|---:|
+| `spsc-seq` / `swiss` / `spin=0` (pure `WSAPoll`) | 1.11 MB | 269.1 ms | 4,607.5 ns | 112.9 µs | 2.18 ms |
+| `spsc-seq` / `swiss` / `spin=2000` / `post-commit` | 1.11 MB | **206.5 ms** | 4,019.2 ns | 167.3 µs | 2.48 ms |
+| `batched` (64) / `swiss` / `spin=2000` / `post-commit` | 1.11 MB | 229.6 ms | 5,587.9 ns | **84.5 µs** | **1.23 ms** |
+| `spsc-seq` / `open` / `spin=2000` / `post-commit` | 1.05 MB | 246.6 ms | 3,725.1 ns | 166.7 µs | 2.23 ms |
+| `spsc-seq` / `direct` / `spin=2000` / `post-commit` | **400 KB** | 215.9 ms | **2,867.3 ns** | **79.7 µs** | 1.37 ms |
+| `spsc-seq` / `swiss` / `spin=2000` / `csum=off` | 1.11 MB | 230.6 ms | 3,283.9 ns | 147.0 µs | 2.03 ms |
+
+- **Takeaways:** Adaptive busy-spin (`spin=2000`) beat pure `WSAPoll` (`-23%` elapsed, `-13%` p50). `spsc-seq` beat `batched` on p50 wake-up latency (`4.02 µs` vs `5.59 µs`) while `batched` halved mean/p99 coherency tail (`84.5 µs` / `1.23 ms`). `DirectOrderIndex` (`400 KB` L2-hot) achieved the lowest p50 (`2.87 µs`) when IDs are dense. Under lossy recovery (`--drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100`), the drained `Recov/Buf Ring->Book` burst hit **`820.7 ns` p50**. *(Single-run desktop Windows scheduling introduces ms-level p99 preemption noise — run `bash scripts/bench_linux.sh` on native Linux with `isolcpus` for clean tail numbers.)*
+
 - **Separated Latency Histograms (`lfq::HdrHistogram<6, 36>`, `18,992 B` L1-resident):**
   - `Steady Wire->Book` measures direct in-order UDP `recv_batch` → `FlatTickOrderBook::process()` done; `Recov/Buf Ring->Book` isolates messages drained from `ReorderBuffer` or TCP recovery.
   - *(Note: on the 4-thread Windows desktop harness, `SpscSeqRingBuffer` → `FlatTickOrderBook` p50 measured `353.5 ns` unicast / `531.9 ns` multicast in the earlier single-hop `--mode legacy` run, and `3.1–4.1 us` p50 / ms-level p99+ spikes in the later full `Wire->Book` runs reflect Windows CPU frequency scaling and OS preemption/scheduling overhead. Use `bash scripts/bench_linux.sh` on native Linux with `epoll` + `recvmmsg` + `SO_BUSY_POLL` + `isolcpus` for clean tail latency.)*

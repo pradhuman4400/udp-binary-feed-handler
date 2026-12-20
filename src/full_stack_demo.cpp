@@ -12,8 +12,10 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
+#include "batched_spsc.hpp"
 #include "consistent_tick_generator.hpp"
 #include "feed/ab_arbitrator.hpp"
 #include "feed/checksum.hpp"
@@ -38,6 +40,17 @@ enum class GenMode : uint8_t {
     Legacy = 2,           // Original 8-symbol TickGenerator (golden checksum 0xdf1d148553322a33)
 };
 
+enum class RingKind : uint8_t {
+    SpscSeq = 0,  // Zero-copy per-slot sequence SPSC ring
+    Batched = 1,  // Coherency-amortized batched SPSC ring
+};
+
+enum class MapKind : uint8_t {
+    Swiss = 0,   // SSE2 16-wide SIMD open-addressing map
+    Open = 1,    // Tombstone-free linear-probing map
+    Direct = 2,  // Direct-indexed array (dense sequential OrderIds)
+};
+
 const char* gen_mode_name(GenMode m) noexcept {
     switch (m) {
         case GenMode::ConsistentL3: return "consistent-l3";
@@ -47,11 +60,29 @@ const char* gen_mode_name(GenMode m) noexcept {
     return "unknown";
 }
 
+const char* ring_kind_name(RingKind r) noexcept {
+    return (r == RingKind::SpscSeq) ? "spsc-seq" : "batched";
+}
+
+const char* map_kind_name(MapKind m) noexcept {
+    switch (m) {
+        case MapKind::Swiss: return "swiss";
+        case MapKind::Open: return "open";
+        case MapKind::Direct: return "direct";
+    }
+    return "unknown";
+}
+
 struct Config {
     uint64_t messages = 50000;
     uint16_t msgs_per_packet = 10;
     uint64_t seed = 0xC0FFEE42ULL;
     GenMode mode = GenMode::ConsistentL3;
+    RingKind ring = RingKind::SpscSeq;
+    MapKind map = MapKind::Swiss;
+    std::size_t max_live_orders = 32768;
+    uint64_t busy_spin_iters = 2000;
+    bool hot_checksum = true;
     uint16_t target_locate = 1;  // 1 = AAPL, 0 = all symbols
     bool multicast = false;
     std::string group_a = "239.255.10.1";
@@ -84,6 +115,11 @@ void print_usage(const char* prog) {
     std::printf(
         "Usage: %s [options]\n"
         "  --mode M               consistent | match | legacy (default: consistent)\n"
+        "  --ring R               spsc-seq | batched (default: spsc-seq)\n"
+        "  --map M                swiss | open | direct (default: swiss)\n"
+        "  --max-live-orders L    Cache-tight live-order capacity for book & adapter (default: 32768)\n"
+        "  --busy-spin-iters N    Adaptive non-blocking spin iterations before Poller::wait (default: 2000)\n"
+        "  --no-hot-checksum      Skip FNV-1a stream hashing on feed-handler thread\n"
         "  --messages N           Total ITCH messages to replay (default: 50000)\n"
         "  --msgs-per-packet K    Max messages per UDP packet (default: 10)\n"
         "  --locate L             Target stock_locate for book (1=AAPL, 0=all; default: 1)\n"
@@ -123,6 +159,37 @@ bool parse_args(int argc, char** argv, Config& cfg) {
                 std::fprintf(stderr, "Unknown --mode '%s'\n", v);
                 return false;
             }
+        } else if (arg == "--ring") {
+            const char* v = need("--ring");
+            if (!v) return false;
+            const std::string_view r(v);
+            if (r == "spsc-seq") cfg.ring = RingKind::SpscSeq;
+            else if (r == "batched") cfg.ring = RingKind::Batched;
+            else {
+                std::fprintf(stderr, "Unknown --ring '%s'\n", v);
+                return false;
+            }
+        } else if (arg == "--map") {
+            const char* v = need("--map");
+            if (!v) return false;
+            const std::string_view m(v);
+            if (m == "swiss") cfg.map = MapKind::Swiss;
+            else if (m == "open") cfg.map = MapKind::Open;
+            else if (m == "direct") cfg.map = MapKind::Direct;
+            else {
+                std::fprintf(stderr, "Unknown --map '%s'\n", v);
+                return false;
+            }
+        } else if (arg == "--max-live-orders") {
+            const char* v = need("--max-live-orders");
+            uint64_t tmp = 0;
+            if (!v || !parse_u64(v, tmp) || tmp < 64) return false;
+            cfg.max_live_orders = static_cast<std::size_t>(tmp);
+        } else if (arg == "--busy-spin-iters") {
+            const char* v = need("--busy-spin-iters");
+            if (!v || !parse_u64(v, cfg.busy_spin_iters)) return false;
+        } else if (arg == "--no-hot-checksum") {
+            cfg.hot_checksum = false;
         } else if (arg == "--messages") {
             const char* v = need("--messages");
             if (!v || !parse_u64(v, cfg.messages) || cfg.messages == 0) return false;
@@ -215,8 +282,8 @@ constexpr uint64_t kShutdownSeq = std::numeric_limits<uint64_t>::max();
 // engine thread separates steady-state wire->book latency from recovery bursts.
 constexpr uint64_t kRecoveredFlagBit = uint64_t{1} << 63;
 
-using OrderRing = lfq::SpscSeqRingBuffer<lob::WireOrderMsg, kRingCapacity>;
-using OrderBook = lob::FlatTickOrderBook<kBookTicks, lob::SwissOrderMap>;
+using SeqRing = lfq::SpscSeqRingBuffer<lob::WireOrderMsg, kRingCapacity>;
+using BatchedRing = lfq::BatchedSpscRingBuffer<lob::WireOrderMsg, kRingCapacity, 64>;
 using LatencyHist = lfq::HdrHistogram<6, 36>;  // ~18.5 KiB L1D-resident, <=1.56% rel err
 
 struct ParityResult {
@@ -279,34 +346,25 @@ void print_latency_row(const char* label, const LatencyHist& h, double ghz) {
                 h.max(), static_cast<double>(h.max()) / ghz);
 }
 
-}  // namespace
+template <typename RingT, typename MapT>
+int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_core) {
+    using OrderBook = lob::FlatTickOrderBook<kBookTicks, MapT>;
+    constexpr bool kIsSeqRing = std::is_same_v<RingT, SeqRing>;
+    constexpr bool kIsDirectMap = std::is_same_v<MapT, lob::DirectOrderIndex>;
 
-int main(int argc, char** argv) {
-    Config cfg;
-    if (!parse_args(argc, argv, cfg)) {
-        print_usage(argv[0]);
-        return 2;
-    }
+    // DirectOrderIndex requires dense IDs in [1, max_id]; Swiss/Open size tightly to live orders.
+    const std::size_t book_capacity = kIsDirectMap
+        ? static_cast<std::size_t>(cfg.messages * 2 + 64)
+        : cfg.max_live_orders;
 
-    feed::net::SocketRuntime runtime;
-    if (!runtime.ok()) {
-        std::fprintf(stderr, "SocketRuntime init failed (%d)\n", runtime.error_code());
-        return 1;
-    }
-
-    const double tsc_ghz = lfq::calibrate_tsc_ghz(40);
-    const auto cores = lfq::select_distinct_physical_cores(2);
-    const int feed_core = cores[0];
-    const int engine_core = cores[1];
     const auto session = feed::wire::make_session(cfg.session);
 
     // Allocate core pipeline objects through custom-memory-allocator (myalloc).
     auto reorder = feed::mem::make_myalloc_unique<feed::ReorderBuffer<kReorderWindow>>(uint64_t{1});
-    auto ring = feed::mem::make_myalloc_unique<OrderRing>();
-    auto book = feed::mem::make_myalloc_unique<OrderBook>(kBookBasePrice, std::size_t{262144});
+    auto ring = feed::mem::make_myalloc_unique<RingT>();
+    auto book = feed::mem::make_myalloc_unique<OrderBook>(kBookBasePrice, book_capacity);
     auto adapter = feed::mem::make_myalloc_unique<feed::integration::ItchToLobAdapter>(
-        static_cast<std::size_t>(cfg.messages * 2 + 64),
-        cfg.target_locate, 100u, kBookBasePrice);
+        cfg.max_live_orders, cfg.target_locate, 100u, kBookBasePrice);
     book->prefault();
 
     feed::recovery::ReplayStore replay_store(static_cast<std::size_t>(cfg.messages));
@@ -399,28 +457,49 @@ int main(int argc, char** argv) {
 
     std::thread engine_thread([&]() {
         engine_pinned = lfq::pin_current_thread(engine_core);
-        while (true) {
-            const lob::WireOrderMsg* slot = nullptr;
-            while ((slot = ring->try_peek()) == nullptr) {
-                lfq::cpu_relax();
-            }
-            if (slot->seq == kShutdownSeq) [[unlikely]] {
-                ring->consume();
-                break;
-            }
-            const uint64_t seq = slot->seq;
-            const uint64_t enq_tsc = slot->enqueue_tsc;
-            book->process(slot->cmd, exec_sink);
-            ring->consume();
-            const uint64_t done_tsc = lfq::rdtsc_end();
-            if (done_tsc >= enq_tsc) {
-                if ((seq & kRecoveredFlagBit) != 0) {
-                    recovered_ring_to_book_hist.record(done_tsc - enq_tsc);
-                } else {
-                    steady_wire_to_book_hist.record(done_tsc - enq_tsc);
+        if constexpr (kIsSeqRing) {
+            while (true) {
+                const lob::WireOrderMsg* slot = nullptr;
+                while ((slot = ring->try_peek()) == nullptr) {
+                    lfq::cpu_relax();
                 }
+                if (slot->seq == kShutdownSeq) [[unlikely]] {
+                    ring->consume();
+                    break;
+                }
+                const uint64_t seq = slot->seq;
+                const uint64_t enq_tsc = slot->enqueue_tsc;
+                book->process(slot->cmd, exec_sink);
+                ring->consume();
+                const uint64_t done_tsc = lfq::rdtsc_end();
+                if (done_tsc >= enq_tsc) {
+                    if ((seq & kRecoveredFlagBit) != 0) {
+                        recovered_ring_to_book_hist.record(done_tsc - enq_tsc);
+                    } else {
+                        steady_wire_to_book_hist.record(done_tsc - enq_tsc);
+                    }
+                }
+                ++lob_cmds_processed;
             }
-            ++lob_cmds_processed;
+        } else {
+            lob::WireOrderMsg msg{};
+            while (true) {
+                ring->pop_spin(msg);
+                if (msg.seq == kShutdownSeq) [[unlikely]] {
+                    ring->flush_consumer();
+                    break;
+                }
+                book->process(msg.cmd, exec_sink);
+                const uint64_t done_tsc = lfq::rdtsc_end();
+                if (done_tsc >= msg.enqueue_tsc) {
+                    if ((msg.seq & kRecoveredFlagBit) != 0) {
+                        recovered_ring_to_book_hist.record(done_tsc - msg.enqueue_tsc);
+                    } else {
+                        steady_wire_to_book_hist.record(done_tsc - msg.enqueue_tsc);
+                    }
+                }
+                ++lob_cmds_processed;
+            }
         }
     });
 
@@ -562,28 +641,42 @@ int main(int argc, char** argv) {
     std::array<std::size_t, feed::net::UdpSocket::kMaxBatchSize> rx_lens{};
     std::array<feed::net::ReadyEvent, 4> ready{};
 
+    auto flush_ring = [&]() noexcept {
+        if constexpr (!kIsSeqRing) {
+            ring->flush_producer();
+        }
+    };
+
     auto push_to_book = [&](const lob::OrderCommand& lcmd) noexcept {
-        lob::WireOrderMsg* slot = nullptr;
-        while ((slot = ring->try_reserve()) == nullptr) {
-            lfq::cpu_relax();
-        }
-        slot->cmd = lcmd;
-        const uint64_t seq = lob_cmds_pushed + 1;
-        if (current_from_recovery) {
-            slot->seq = seq | kRecoveredFlagBit;
-            slot->enqueue_tsc = lfq::rdtsc_start();
+        const uint64_t raw_seq = lob_cmds_pushed + 1;
+        const uint64_t tagged_seq = current_from_recovery ? (raw_seq | kRecoveredFlagBit) : raw_seq;
+        const uint64_t ts = current_from_recovery ? lfq::rdtsc_start() : current_wire_rx_tsc;
+        if constexpr (kIsSeqRing) {
+            lob::WireOrderMsg* slot = nullptr;
+            while ((slot = ring->try_reserve()) == nullptr) {
+                lfq::cpu_relax();
+            }
+            slot->cmd = lcmd;
+            slot->seq = tagged_seq;
+            slot->enqueue_tsc = ts;
+            ring->commit();
         } else {
-            slot->seq = seq;
-            slot->enqueue_tsc = current_wire_rx_tsc;
+            lob::WireOrderMsg msg{};
+            msg.cmd = lcmd;
+            msg.seq = tagged_seq;
+            msg.enqueue_tsc = ts;
+            ring->push_spin(msg);
         }
-        ring->commit();
         ++lob_cmds_pushed;
     };
 
     auto emit_ordered = [&](const feed::OrderCommand& cmd) noexcept {
-        ordered_stream.update_command(cmd);
-        ++ordered_count;
+        // Publish into SPSC ring FIRST so the engine core wakes before checksum hashing.
         adapter->translate(cmd, push_to_book);
+        if (cfg.hot_checksum) {
+            ordered_stream.update_command(cmd);
+        }
+        ++ordered_count;
     };
 
     auto submit_cmd = [&](const feed::OrderCommand& cmd) noexcept {
@@ -640,13 +733,15 @@ int main(int argc, char** argv) {
         sync_tcp();
     };
 
-    auto drain_udp = [&](const feed::net::UdpSocket& sock, feed::FeedLeg leg) {
+    auto drain_udp = [&](const feed::net::UdpSocket& sock, feed::FeedLeg leg) -> bool {
+        bool any = false;
         while (true) {
             const auto br = sock.recv_batch(
                 rx_slab.data(), kDatagramStride, cfg.batch_size, rx_lens);
             if (br.status != feed::net::IoStatus::Ok || br.count == 0) {
                 break;
             }
+            any = true;
             const uint64_t rx_tsc = lfq::rdtsc_start();
             ++batch_calls;
             batch_datagrams += br.count;
@@ -656,26 +751,23 @@ int main(int argc, char** argv) {
                 (void)arb.process(leg, rx_slab.data() + i * kDatagramStride,
                                   rx_lens[i], submit_cmd);
             }
+            flush_ring();
             if (br.count < cfg.batch_size) {
                 break;
             }
         }
+        return any;
     };
 
-    auto idle_since = std::chrono::steady_clock::now();
-    bool idle_armed = false;
-    const auto hard_deadline = wall_start + std::chrono::seconds(5);
-
-    while (std::chrono::steady_clock::now() < hard_deadline) {
-        const int n = poller.wait(ready, 1);
+    auto dispatch_poll = [&](int timeout_ms) {
+        flush_ring();
+        const int n = poller.wait(ready, timeout_ms);
         for (int i = 0; i < n; ++i) {
             const auto& ev = ready[static_cast<std::size_t>(i)];
             if (ev.tag == kTagFeedA) {
-                drain_udp(rx_a, feed::FeedLeg::A);
-                idle_armed = false;
+                (void)drain_udp(rx_a, feed::FeedLeg::A);
             } else if (ev.tag == kTagFeedB) {
-                drain_udp(rx_b, feed::FeedLeg::B);
-                idle_armed = false;
+                (void)drain_udp(rx_b, feed::FeedLeg::B);
             } else if (ev.tag == kTagTcp) {
                 current_from_recovery = true;
                 tcp_client.poll_step(
@@ -683,9 +775,40 @@ int main(int argc, char** argv) {
                     [&](uint64_t seq, const std::byte* msg, std::size_t len) noexcept {
                         (void)arb.handler().process_recovered_message(seq, msg, len, submit_cmd);
                     });
+                flush_ring();
                 current_from_recovery = false;
+            }
+        }
+        return n > 0;
+    };
+
+    auto idle_since = std::chrono::steady_clock::now();
+    bool idle_armed = false;
+    uint64_t spin = 0;
+    const auto hard_deadline = wall_start + std::chrono::seconds(5);
+
+    while (std::chrono::steady_clock::now() < hard_deadline) {
+        bool did_work = false;
+        if (drain_udp(rx_a, feed::FeedLeg::A)) did_work = true;
+        if (cfg.ab && drain_udp(rx_b, feed::FeedLeg::B)) did_work = true;
+
+        if (did_work) {
+            spin = 0;
+            idle_armed = false;
+        } else if (cfg.busy_spin_iters > 0 && spin < cfg.busy_spin_iters) {
+            ++spin;
+            lfq::cpu_relax();
+            if ((spin & 63u) == 0u && tcp_client.busy()) {
+                if (dispatch_poll(0)) {
+                    spin = 0;
+                    idle_armed = false;
+                }
+            }
+        } else {
+            if (dispatch_poll(1)) {
                 idle_armed = false;
             }
+            spin = 0;
         }
         schedule_recovery();
 
@@ -710,6 +833,7 @@ int main(int argc, char** argv) {
     lob::WireOrderMsg stop_msg{};
     stop_msg.seq = kShutdownSeq;
     ring->push_spin(stop_msg);
+    flush_ring();
 
     pub_thread.join();
     engine_thread.join();
@@ -730,13 +854,16 @@ int main(int argc, char** argv) {
     const auto& cs = tcp_client.stats();
     const auto& as = adapter->stats();
 
-    const bool stream_match = (ordered_stream.value() == tx_sum.ref_stream_checksum);
+    const bool stream_match = !cfg.hot_checksum ||
+                              (ordered_stream.value() == tx_sum.ref_stream_checksum);
     ParityResult parity{true, {}};
     bool trades_match = true;
     bool zero_rejects_ok = true;
     if (cfg.mode != GenMode::Legacy) {
         parity = compare_snapshots(ref_snapshot, book->snapshot());
-        zero_rejects_ok = (exec_sink.rejected == 0) && (as.untracked_refs == 0);
+        zero_rejects_ok = (exec_sink.rejected == 0) &&
+                          (as.untracked_refs == 0) &&
+                          (as.table_full == 0);
         if (cfg.mode == GenMode::ConsistentMatch) {
             trades_match = (exec_sink.trades == tx_sum.ref_trades) &&
                            (exec_sink.traded_qty == tx_sum.ref_traded_qty);
@@ -759,8 +886,9 @@ int main(int argc, char** argv) {
         : 0.0;
 
     std::printf("=== End-to-End 4-Repo Trading Pipeline Report ===\n");
-    std::printf("Mode / Stack      : mode=%s | myalloc + SpscSeqRingBuffer(0-copy) + FlatTickOrderBook(SwissOrderMap) + HdrHistogram\n",
-                gen_mode_name(cfg.mode));
+    std::printf("Mode / Stack      : mode=%s | ring=%s | map=%s | live_cap=%zu | spin=%" PRIu64 " | csum=%s\n",
+                gen_mode_name(cfg.mode), ring_kind_name(cfg.ring), map_kind_name(cfg.map),
+                cfg.max_live_orders, cfg.busy_spin_iters, cfg.hot_checksum ? "post-commit" : "off");
     std::printf("Transport         : %s | Poller=%s | Batch=%s (size=%zu, avg=%.2f) | SO_BUSY_POLL=%s\n",
                 cfg.multicast ? "UDP Multicast" : "UDP Loopback Unicast",
                 feed::net::Poller::backend_name(),
@@ -780,15 +908,19 @@ int main(int argc, char** argv) {
     }
     std::printf(" | TCP(req=%" PRIu64 " recov=%" PRIu64 " err=%" PRIu64 ")\n",
                 cs.requests_sent, cs.messages_recovered, cs.replays_errored);
-    std::printf("Ordered FNV-1a 64 : ref=0x%016" PRIx64 " rx=0x%016" PRIx64 " [%s]\n",
-                tx_sum.ref_stream_checksum, ordered_stream.value(),
-                stream_match ? "MATCH" : "MISMATCH");
+    if (cfg.hot_checksum) {
+        std::printf("Ordered FNV-1a 64 : ref=0x%016" PRIx64 " rx=0x%016" PRIx64 " [%s]\n",
+                    tx_sum.ref_stream_checksum, ordered_stream.value(),
+                    stream_match ? "MATCH" : "MISMATCH");
+    } else {
+        std::printf("Ordered FNV-1a 64 : [SKIPPED (--no-hot-checksum)]\n");
+    }
     std::printf("Adapter           : adds=%" PRIu64 " cancels=%" PRIu64 " mods=%" PRIu64
                 " replaces=%" PRIu64 " execs=%" PRIu64 " prints=%" PRIu64
-                " filtered=%" PRIu64 " untracked=%" PRIu64 "\n",
+                " filtered=%" PRIu64 " untracked=%" PRIu64 " full=%" PRIu64 "\n",
                 as.adds_emitted, as.cancels_emitted, as.modifies_emitted,
                 as.replaces_emitted, as.executes_emitted, as.trade_prints,
-                as.itch_filtered_out, as.untracked_refs);
+                as.itch_filtered_out, as.untracked_refs, as.table_full);
     std::printf("FlatTickOrderBook : accepted=%" PRIu64 " cancelled=%" PRIu64
                 " modified=%" PRIu64 " trades=%" PRIu64 " traded_qty=%" PRIu64
                 " rejected=%" PRIu64 " active=%zu | invariants=[%s]\n",
@@ -814,7 +946,7 @@ int main(int argc, char** argv) {
                 tob.has_ask ? "" : "none(", tob.has_ask ? tob.best_ask : 0, tob.ask_qty);
     print_latency_row("Steady Wire->Book", steady_wire_to_book_hist, tsc_ghz);
     print_latency_row("Recov/Buf Ring->Book", recovered_ring_to_book_hist, tsc_ghz);
-    std::printf("SwissOrderMap Mem : book=%zu B | adapter=%zu B | hdr_hist=%zu B\n",
+    std::printf("OrderMap Memory   : book=%zu B | adapter=%zu B | hdr_hist=%zu B\n",
                 book->order_map_memory_bytes(), adapter->map_memory_bytes(),
                 LatencyHist::memory_bytes());
     std::printf("myalloc Telemetry : allocs=%" PRIu64 " frees=%" PRIu64
@@ -825,4 +957,43 @@ int main(int argc, char** argv) {
                 myalloc_stats.peak_os_mapped_bytes, myalloc_verify == 0 ? "PASS" : "FAIL");
     std::printf("Result            : %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
+}
+
+template <typename RingT>
+int dispatch_map(const Config& cfg, double tsc_ghz, int feed_core, int engine_core) {
+    switch (cfg.map) {
+        case MapKind::Swiss:
+            return run_pipeline<RingT, lob::SwissOrderMap>(cfg, tsc_ghz, feed_core, engine_core);
+        case MapKind::Open:
+            return run_pipeline<RingT, lob::OpenAddressingOrderMap>(cfg, tsc_ghz, feed_core, engine_core);
+        case MapKind::Direct:
+            return run_pipeline<RingT, lob::DirectOrderIndex>(cfg, tsc_ghz, feed_core, engine_core);
+    }
+    return 2;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Config cfg;
+    if (!parse_args(argc, argv, cfg)) {
+        print_usage(argv[0]);
+        return 2;
+    }
+
+    feed::net::SocketRuntime runtime;
+    if (!runtime.ok()) {
+        std::fprintf(stderr, "SocketRuntime init failed (%d)\n", runtime.error_code());
+        return 1;
+    }
+
+    const double tsc_ghz = lfq::calibrate_tsc_ghz(40);
+    const auto cores = lfq::select_distinct_physical_cores(2);
+    const int feed_core = cores[0];
+    const int engine_core = cores[1];
+
+    if (cfg.ring == RingKind::SpscSeq) {
+        return dispatch_map<SeqRing>(cfg, tsc_ghz, feed_core, engine_core);
+    }
+    return dispatch_map<BatchedRing>(cfg, tsc_ghz, feed_core, engine_core);
 }

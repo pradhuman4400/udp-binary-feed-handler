@@ -26,6 +26,7 @@
 #include "feed/reorder_buffer.hpp"
 #include "feed/sequence_tracker.hpp"
 #include "feed/socket.hpp"
+#include "../src/tick_generator.hpp"
 
 // Global allocation counter to prove zero heap allocations on the hot path.
 namespace {
@@ -848,6 +849,178 @@ void test_multicast_loopback() {
     CHECK(got == cmds[1]);
 }
 
+void test_randomized_seq_reorder_ab_fuzz() {
+    // 200 deterministic trials (~100k msgs) mixing drops on A/B legs, duplicates,
+    // out-of-order shuffling, partial-overlap retransmits, silent-gap heartbeats,
+    // and TCP gap-fill recovery (including duplicate fills of already-seen ranges).
+    struct FuzzPkt {
+        std::array<std::byte, feed::wire::kMaxMtuPayload> bytes{};
+        std::size_t len{0};
+        feed::FeedLeg leg{feed::FeedLeg::A};
+    };
+
+    feed::sim::SplitMix64 rng(0xFEEDFACE12345678ULL);
+    const auto sample = make_sample_commands();
+    auto reorder = feed::ReorderBuffer<1024>(1);
+    std::vector<feed::OrderCommand> truth;
+    std::vector<uint8_t> seen;
+    std::vector<FuzzPkt> in_flight;
+
+    constexpr int kTrials = 200;
+    uint64_t total_msgs_fuzzed = 0;
+
+    for (int trial = 0; trial < kTrials; ++trial) {
+        const std::size_t n_msgs = 200 + static_cast<std::size_t>(rng.next() % 401);
+        total_msgs_fuzzed += n_msgs;
+
+        truth.resize(n_msgs);
+        feed::Fnv1a64 ref_cs;
+        for (std::size_t i = 0; i < n_msgs; ++i) {
+            feed::OrderCommand c = sample[i % sample.size()];
+            c.seq_num = static_cast<uint64_t>(i + 1);
+            c.timestamp_ns += static_cast<uint64_t>(trial) * 10000ULL + static_cast<uint64_t>(i);
+            if (c.kind == feed::MsgKind::Add ||
+                c.kind == feed::MsgKind::Modify ||
+                c.kind == feed::MsgKind::Trade) {
+                c.price += static_cast<uint32_t>(i * 10);
+            }
+            truth[i] = c;
+            ref_cs.update_command(c);
+        }
+
+        in_flight.clear();
+        feed::wire::PacketBuilder builder(feed::wire::make_session("FUZZ0001"));
+        std::size_t pos = 0;
+        while (pos < n_msgs) {
+            const std::size_t batch = 1 + static_cast<std::size_t>(rng.next() % 10);
+            const std::size_t end = (pos + batch <= n_msgs) ? (pos + batch) : n_msgs;
+            builder.reset(static_cast<uint64_t>(pos + 1));
+            for (std::size_t i = pos; i < end; ++i) {
+                CHECK(builder.append(truth[i]));
+            }
+            const std::size_t pkt_len = builder.finalize();
+
+            auto enqueue_leg = [&](feed::FeedLeg leg) {
+                FuzzPkt fp{};
+                std::memcpy(fp.bytes.data(), builder.data(), pkt_len);
+                fp.len = pkt_len;
+                fp.leg = leg;
+                in_flight.push_back(fp);
+            };
+
+            // Independent per-leg loss (~25% each) and occasional duplication (~20%).
+            if ((rng.next() % 100) >= 25) {
+                enqueue_leg(feed::FeedLeg::A);
+                if ((rng.next() % 100) < 20) enqueue_leg(feed::FeedLeg::A);
+            }
+            if ((rng.next() % 100) >= 25) {
+                enqueue_leg(feed::FeedLeg::B);
+                if ((rng.next() % 100) < 20) enqueue_leg(feed::FeedLeg::B);
+            }
+
+            // Occasional partial-overlap retransmit shifting left by 1..3 messages.
+            if (pos >= 3 && (rng.next() % 100) < 25) {
+                const std::size_t ov_start = pos - (1 + static_cast<std::size_t>(rng.next() % 3));
+                const std::size_t ov_end = (end + 1 <= n_msgs && (rng.next() & 1ULL)) ? (end + 1) : end;
+                builder.reset(static_cast<uint64_t>(ov_start + 1));
+                for (std::size_t i = ov_start; i < ov_end; ++i) {
+                    CHECK(builder.append(truth[i]));
+                }
+                FuzzPkt ov{};
+                ov.len = builder.finalize();
+                std::memcpy(ov.bytes.data(), builder.data(), ov.len);
+                ov.leg = (rng.next() & 1ULL) ? feed::FeedLeg::A : feed::FeedLeg::B;
+                in_flight.push_back(ov);
+            }
+
+            // Occasional heartbeat carrying next sequence number (reveals silent tail loss).
+            if ((rng.next() % 100) < 15) {
+                FuzzPkt hb{};
+                hb.len = builder.finalize_heartbeat(static_cast<uint64_t>(end + 1));
+                std::memcpy(hb.bytes.data(), builder.data(), hb.len);
+                hb.leg = feed::FeedLeg::A;
+                in_flight.push_back(hb);
+            }
+
+            pos = end;
+        }
+
+        // Fisher-Yates shuffle to simulate arbitrary UDP reordering across both legs.
+        for (std::size_t i = in_flight.size(); i > 1; --i) {
+            const std::size_t j = static_cast<std::size_t>(rng.next() % i);
+            std::swap(in_flight[i - 1], in_flight[j]);
+        }
+
+        // Use a larger gap table than default 64 because randomized 25% loss across
+        // 600 shuffled packets can briefly open >64 disjoint missing intervals.
+        feed::AbArbitratorBase<256> arb(1);
+        reorder.reset(1);
+        seen.assign(n_msgs, 0);
+        feed::Fnv1a64 got_cs;
+        uint64_t emitted = 0;
+
+        auto emit_ordered = [&](const feed::OrderCommand& c) noexcept {
+            const std::size_t idx = static_cast<std::size_t>(c.seq_num - 1);
+            if (idx < seen.size()) {
+                ++seen[idx];
+            }
+            got_cs.update_command(c);
+            ++emitted;
+        };
+        auto submit = [&](const feed::OrderCommand& c) noexcept {
+            (void)reorder.submit(c, emit_ordered);
+        };
+
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_track_allocs.store(true, std::memory_order_relaxed);
+
+        for (const auto& fp : in_flight) {
+            const auto res = arb.process(fp.leg, fp.bytes.data(), fp.len, submit);
+            CHECK(res.framing_valid);
+        }
+
+        // Tail EOS reveals any dropped suffix past the last delivered packet.
+        const std::size_t eos_len =
+            builder.finalize_end_of_session(static_cast<uint64_t>(n_msgs + 1));
+        (void)arb.process(feed::FeedLeg::A, builder.data(), eos_len, submit);
+
+        // Simulated TCP gap-fill draining every pending gap (plus occasional dup fill).
+        std::array<std::byte, feed::wire::kMaxMessageSize> raw{};
+        std::array<feed::GapRange, 256> gaps_copy{};
+        const auto pending = arb.tracker().pending_gaps();
+        const std::size_t gap_n = pending.size();
+        for (std::size_t i = 0; i < gap_n; ++i) {
+            gaps_copy[i] = pending[i];
+        }
+        for (std::size_t i = 0; i < gap_n; ++i) {
+            for (uint64_t seq = gaps_copy[i].first; seq <= gaps_copy[i].last; ++seq) {
+                const std::size_t mlen = feed::wire::encode_message(
+                    raw.data(), raw.size(), truth[static_cast<std::size_t>(seq - 1)]);
+                CHECK(arb.handler().process_recovered_message(seq, raw.data(), mlen, submit));
+                // Duplicate recovery delivery must be suppressed cleanly.
+                CHECK(!arb.handler().process_recovered_message(seq, raw.data(), mlen, submit));
+            }
+        }
+
+        g_track_allocs.store(false, std::memory_order_relaxed);
+
+        CHECK(g_alloc_count.load(std::memory_order_relaxed) == 0);
+        CHECK(arb.tracker().stats().gap_table_overflows == 0);
+        CHECK(!arb.tracker().has_gaps());
+        CHECK(reorder.empty());
+        CHECK(reorder.stats().window_overflows == 0);
+        CHECK(arb.handler().parse_errors() == 0);
+        CHECK(emitted == n_msgs);
+        CHECK(got_cs.value() == ref_cs.value());
+        for (std::size_t i = 0; i < n_msgs; ++i) {
+            CHECK(seen[i] == 1);
+        }
+    }
+
+    std::printf("  [info] fuzzed %d trials / %" PRIu64 " msgs with 0 heap allocs\n",
+                kTrials, total_msgs_fuzzed);
+}
+
 }  // namespace
 
 int main() {
@@ -863,6 +1036,7 @@ int main() {
     RUN_TEST(test_ab_arbitrator);
     RUN_TEST(test_tcp_recovery_end_to_end);
     RUN_TEST(test_multicast_loopback);
+    RUN_TEST(test_randomized_seq_reorder_ab_fuzz);
 
     std::printf("\nSummary: %d tests run, %d failure(s)\n", g_tests_run, g_failures);
     return g_failures == 0 ? 0 : 1;
