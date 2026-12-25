@@ -318,14 +318,21 @@ int main(int argc, char** argv) {
 
     feed::recovery::TcpRecoveryClient tcp_client(session);
     uint32_t tcp_reg_events = 0;
+    std::uintptr_t tcp_reg_handle = feed::net::kInvalidSocketHandle;
+    auto now_ms = []() noexcept -> uint64_t {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
     if (cfg.recover) {
-        if (!tcp_client.connect("127.0.0.1", bound_tcp_port)) {
+        if (!tcp_client.connect("127.0.0.1", bound_tcp_port, now_ms())) {
             std::fprintf(stderr, "Failed to initiate TCP recovery connect\n");
             return 1;
         }
         tcp_reg_events = tcp_client.desired_poll_events();
+        tcp_reg_handle = tcp_client.raw_handle();
         if (tcp_reg_events != 0 &&
-            !poller.add(tcp_client.raw_handle(), tcp_reg_events, kTagTcp)) {
+            tcp_reg_handle != feed::net::kInvalidSocketHandle &&
+            !poller.add(tcp_reg_handle, tcp_reg_events, kTagTcp)) {
             std::fprintf(stderr, "Failed to register TCP recovery socket on Poller\n");
             return 1;
         }
@@ -481,17 +488,38 @@ int main(int argc, char** argv) {
     bool gap_timer_armed = false;
 
     auto sync_tcp_interest = [&]() {
-        if (!cfg.recover || tcp_client.raw_handle() == feed::net::kInvalidSocketHandle) {
+        if (!cfg.recover) {
+            return;
+        }
+        const std::uintptr_t cur_handle = tcp_client.raw_handle();
+        if (cur_handle == feed::net::kInvalidSocketHandle) {
+            if (tcp_reg_handle != feed::net::kInvalidSocketHandle && tcp_reg_events != 0) {
+                (void)poller.remove(tcp_reg_handle);
+            }
+            tcp_reg_handle = feed::net::kInvalidSocketHandle;
+            tcp_reg_events = 0;
             return;
         }
         const uint32_t want = tcp_client.desired_poll_events();
         if (want == 0) {
             if (tcp_reg_events != 0) {
-                (void)poller.remove(tcp_client.raw_handle());
+                (void)poller.remove(tcp_reg_handle);
+                tcp_reg_events = 0;
+                tcp_reg_handle = feed::net::kInvalidSocketHandle;
+            }
+        } else if (cur_handle != tcp_reg_handle) {
+            if (tcp_reg_handle != feed::net::kInvalidSocketHandle && tcp_reg_events != 0) {
+                (void)poller.remove(tcp_reg_handle);
+            }
+            if (poller.add(cur_handle, want, kTagTcp)) {
+                tcp_reg_handle = cur_handle;
+                tcp_reg_events = want;
+            } else {
+                tcp_reg_handle = feed::net::kInvalidSocketHandle;
                 tcp_reg_events = 0;
             }
         } else if (want != tcp_reg_events) {
-            (void)poller.modify(tcp_client.raw_handle(), want, kTagTcp);
+            (void)poller.modify(cur_handle, want, kTagTcp);
             tcp_reg_events = want;
         }
     };
@@ -500,6 +528,8 @@ int main(int argc, char** argv) {
         if (!cfg.recover) {
             return;
         }
+        const uint64_t t_ms = now_ms();
+        tcp_client.maintain(t_ms);
         const auto pending = arb.tracker().pending_gaps();
         if (pending.empty()) {
             gap_timer_armed = false;
@@ -512,10 +542,12 @@ int main(int argc, char** argv) {
             if (!gap_timer_armed) {
                 first_gap_seen_at = now;
                 gap_timer_armed = true;
+                sync_tcp_interest();
                 return;
             }
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - first_gap_seen_at)
                     .count() < static_cast<int64_t>(cfg.recovery_grace_ms)) {
+                sync_tcp_interest();
                 return;
             }
         }
@@ -523,7 +555,7 @@ int main(int argc, char** argv) {
         for (const auto& g : pending) {
             (void)tcp_client.enqueue_gap(g);
         }
-        tcp_client.flush_pending_requests();
+        tcp_client.flush_pending_requests(t_ms);
         sync_tcp_interest();
     };
 
@@ -557,7 +589,8 @@ int main(int argc, char** argv) {
                     ev.events,
                     [&](uint64_t seq, const std::byte* msg, std::size_t len) noexcept {
                         (void)arb.handler().process_recovered_message(seq, msg, len, submit_cmd);
-                    });
+                    },
+                    now_ms());
                 idle_armed = false;
             }
         }

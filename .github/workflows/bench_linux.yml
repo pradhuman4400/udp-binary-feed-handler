@@ -1,0 +1,33 @@
+name: Linux Benchmark
+
+on:
+  workflow_dispatch:
+
+jobs:
+  linux-bench:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Run scripts/bench_linux.sh (shared GitHub-hosted VM; not bare-metal isolcpus)
+        run: |
+          chmod +x scripts/bench_linux.sh
+          ./scripts/bench_linux.sh | tee bench_linux_output.txt
+
+      - name: Publish summary
+        run: |
+          echo "### Linux Benchmark Output (shared GitHub-hosted Ubuntu VM)" >> "$GITHUB_STEP_SUMMARY"
+          echo "> Note: Shared runner VMs exhibit scheduler noise vs. dedicated \`isolcpus\` bare metal." >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          cat bench_linux_output.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark log
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-bench-output
+          path: bench_linux_output.txt

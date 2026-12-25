@@ -26,6 +26,10 @@ struct ProcessResult {
 template <std::size_t MaxPendingGaps = 64>
 class FeedHandlerBase {
 public:
+    // Maximum messages staged on the stack for single-pass atomic decoding.
+    // Standard 1472-byte UDP MTU holds at most (1472 - 20) / (14 + 2) = 90 messages.
+    static constexpr std::size_t kInlineStageCap = 96;
+
     explicit FeedHandlerBase(uint64_t initial_seq = 1) noexcept
         : tracker_(initial_seq) {}
 
@@ -40,7 +44,78 @@ public:
                                                  OnCommand&& on_command) noexcept {
         ProcessResult res{};
 
-        // Reject malformed/truncated/invalid packets before touching sequence state.
+        // Peek header first so in-order and gap-opening MTU packets run a single
+        // atomic staged decode pass, while Feed B duplicates skip decoding entirely.
+        const ParseStatus hs = parse_packet_header(data, len, res.header);
+        if (hs == ParseStatus::Heartbeat || hs == ParseStatus::EndOfSession) {
+            if (len != wire::kPacketHeaderSize) {
+                res.parse_status = ParseStatus::InvalidMessageLength;
+                ++parse_errors_;
+                return res;
+            }
+            res.parse_status = hs;
+            res.framing_valid = true;
+            res.seq = tracker_.on_packet(res.header.first_seq, res.header.message_count);
+            return res;
+        }
+        if (hs != ParseStatus::Ok) {
+            res.parse_status = hs;
+            ++parse_errors_;
+            return res;
+        }
+
+        const bool in_order_candidate = (res.header.first_seq == tracker_.expected_seq());
+        const bool gap_open_candidate = (res.header.first_seq > tracker_.expected_seq());
+
+        // Single-pass atomic decode: stage every message into the pre-allocated member
+        // buffer (zero per-packet zero-init!) so a malformed trailing message cannot
+        // mutate SequenceTracker or emit partial commands.
+        if ((in_order_candidate || gap_open_candidate) &&
+            res.header.message_count <= kInlineStageCap) [[likely]] {
+            std::size_t pos = wire::kPacketHeaderSize;
+            for (uint16_t i = 0; i < res.header.message_count; ++i) {
+                if (len - pos < wire::kMsgLenPrefixSize) {
+                    res.parse_status = ParseStatus::BufferTooShort;
+                    ++parse_errors_;
+                    return res;
+                }
+                const std::size_t msg_len = endian::load_be16(data + pos);
+                pos += wire::kMsgLenPrefixSize;
+                if (msg_len == 0 || len - pos < msg_len) {
+                    res.parse_status = ParseStatus::InvalidMessageLength;
+                    ++parse_errors_;
+                    return res;
+                }
+                const ParseStatus ms = decode_message(
+                    data + pos, msg_len, res.header.first_seq + i, staged_[i]);
+                if (ms != ParseStatus::Ok) {
+                    res.parse_status = ms;
+                    ++parse_errors_;
+                    return res;
+                }
+                pos += msg_len;
+            }
+            if (pos != len) {
+                res.parse_status = ParseStatus::InvalidMessageLength;
+                ++parse_errors_;
+                return res;
+            }
+
+            res.parse_status = ParseStatus::Ok;
+            res.framing_valid = true;
+            res.seq = tracker_.on_packet(res.header.first_seq, res.header.message_count);
+            if (!res.seq.all_accepted) {
+                return res;
+            }
+            for (uint16_t i = 0; i < res.header.message_count; ++i) {
+                on_command(staged_[i]);
+                ++res.messages_emitted;
+            }
+            return res;
+        }
+
+        // Slow / jumbo path: reject malformed/truncated/invalid packets before touching
+        // sequence state, and skip message decoding completely on duplicates.
         const ParseStatus fs = validate_packet_framing(data, len, res.header);
         res.parse_status = fs;
         if (fs != ParseStatus::Ok &&
@@ -51,37 +126,6 @@ public:
         }
         res.framing_valid = true;
 
-        if (fs == ParseStatus::Heartbeat || fs == ParseStatus::EndOfSession) {
-            res.seq = tracker_.on_packet(res.header.first_seq, res.header.message_count);
-            return res;
-        }
-
-        // Fast path: avoid touching the 1 KB accepted_ranges stack buffer on in-order traffic.
-        if (res.header.first_seq == tracker_.expected_seq()) [[likely]] {
-            res.seq = tracker_.on_packet(res.header.first_seq, res.header.message_count);
-            if (!res.seq.all_accepted) {
-                return res;
-            }
-            std::size_t pos = wire::kPacketHeaderSize;
-            OrderCommand cmd{};
-            for (uint16_t i = 0; i < res.header.message_count; ++i) {
-                const std::size_t msg_len = endian::load_be16(data + pos);
-                pos += wire::kMsgLenPrefixSize;
-                const uint64_t msg_seq = res.header.first_seq + i;
-                const ParseStatus ms = decode_message(data + pos, msg_len, msg_seq, cmd);
-                if (ms != ParseStatus::Ok) {
-                    res.parse_status = ms;
-                    ++parse_errors_;
-                    return res;
-                }
-                on_command(cmd);
-                ++res.messages_emitted;
-                pos += msg_len;
-            }
-            return res;
-        }
-
-        // Slow path: duplicate, gap, out-of-order fill, or partial overlap.
         std::array<GapRange, MaxPendingGaps> accepted_ranges{};
         res.seq = tracker_.on_packet(
             res.header.first_seq,
@@ -144,6 +188,7 @@ public:
 
 private:
     SequenceTrackerBase<MaxPendingGaps> tracker_{1};
+    std::array<OrderCommand, kInlineStageCap> staged_{};
     uint64_t parse_errors_{0};
 };
 

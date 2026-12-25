@@ -40,8 +40,11 @@ add_executable(bench_feed src/bench_feed.cpp)
 target_include_directories(bench_feed PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(bench_feed PRIVATE feed_core Threads::Threads)
 
+add_executable(itch50_replay src/itch50_replay.cpp)
+target_link_libraries(itch50_replay PRIVATE feed_core)
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    foreach(tgt test_feed replay_driver pipeline_demo bench_feed)
+    foreach(tgt test_feed replay_driver pipeline_demo bench_feed itch50_replay)
         target_compile_options(${tgt} PRIVATE
             -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wstrict-aliasing=2)
     endforeach()
@@ -64,11 +67,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/custom-memory-allocator/src/a
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/custom-memory-allocator/src)
     target_link_libraries(myalloc_core PUBLIC Threads::Threads)
 
-    foreach(tgt test_full_stack full_stack_demo)
+    foreach(tgt test_full_stack full_stack_demo multicore_stack_demo)
         if("${tgt}" STREQUAL "test_full_stack")
             add_executable(${tgt} tests/test_full_stack.cpp)
-        else()
+        elseif("${tgt}" STREQUAL "full_stack_demo")
             add_executable(${tgt} src/full_stack_demo.cpp)
+        else()
+            add_executable(${tgt} src/multicore_stack_demo.cpp)
         endif()
         target_include_directories(${tgt} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_include_directories(${tgt} SYSTEM PRIVATE
@@ -84,4 +89,5 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/custom-memory-allocator/src/a
     add_test(NAME full_stack_unit COMMAND test_full_stack)
     add_test(NAME full_stack_consistent_l3 COMMAND full_stack_demo --mode consistent --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100)
     add_test(NAME full_stack_consistent_match COMMAND full_stack_demo --mode match --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100)
+    add_test(NAME multicore_sharded_spmc_shm_stp COMMAND multicore_stack_demo --messages 40000 --symbols 8 --shards 4)
 endif()

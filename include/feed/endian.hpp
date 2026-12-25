@@ -110,6 +110,15 @@ static_assert(std::endian::native == std::endian::little ||
     return from_be32(raw);
 }
 
+[[nodiscard]] inline uint64_t load_be48(const std::byte* p) noexcept {
+    return (static_cast<uint64_t>(load_u8(p + 0)) << 40) |
+           (static_cast<uint64_t>(load_u8(p + 1)) << 32) |
+           (static_cast<uint64_t>(load_u8(p + 2)) << 24) |
+           (static_cast<uint64_t>(load_u8(p + 3)) << 16) |
+           (static_cast<uint64_t>(load_u8(p + 4)) << 8) |
+           static_cast<uint64_t>(load_u8(p + 5));
+}
+
 [[nodiscard]] inline uint64_t load_be64(const std::byte* p) noexcept {
     uint64_t raw{};
     std::memcpy(&raw, p, sizeof(raw));
@@ -128,6 +137,15 @@ inline void store_be16(std::byte* p, uint16_t v) noexcept {
 inline void store_be32(std::byte* p, uint32_t v) noexcept {
     const uint32_t be = to_be32(v);
     std::memcpy(p, &be, sizeof(be));
+}
+
+inline void store_be48(std::byte* p, uint64_t v) noexcept {
+    store_u8(p + 0, static_cast<uint8_t>((v >> 40) & 0xFFu));
+    store_u8(p + 1, static_cast<uint8_t>((v >> 32) & 0xFFu));
+    store_u8(p + 2, static_cast<uint8_t>((v >> 24) & 0xFFu));
+    store_u8(p + 3, static_cast<uint8_t>((v >> 16) & 0xFFu));
+    store_u8(p + 4, static_cast<uint8_t>((v >> 8) & 0xFFu));
+    store_u8(p + 5, static_cast<uint8_t>(v & 0xFFu));
 }
 
 inline void store_be64(std::byte* p, uint64_t v) noexcept {

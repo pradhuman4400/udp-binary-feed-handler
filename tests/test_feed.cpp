@@ -18,6 +18,7 @@
 #include "feed/decoder.hpp"
 #include "feed/endian.hpp"
 #include "feed/feed_handler.hpp"
+#include "feed/itch50.hpp"
 #include "feed/order_command.hpp"
 #include "feed/protocol.hpp"
 #include "feed/recovery_client.hpp"
@@ -1021,6 +1022,336 @@ void test_randomized_seq_reorder_ab_fuzz() {
                 kTrials, total_msgs_fuzzed);
 }
 
+void test_feed_handler_single_pass_atomicity() {
+    const auto cmds = make_sample_commands();
+    feed::wire::PacketBuilder b;
+    b.reset(1);
+    CHECK(b.append(cmds[0]));
+    CHECK(b.append(cmds[1]));
+    CHECK(b.append(cmds[2]));
+    CHECK(b.append(cmds[5]));  // Trade message at index 3 (offset of side = +21).
+    const std::size_t pkt_len = b.finalize();
+
+    // Corrupt Trade message's side byte (last message in packet).
+    std::array<std::byte, feed::wire::kMaxMtuPayload> bad{};
+    std::memcpy(bad.data(), b.data(), pkt_len);
+    std::size_t off = feed::wire::kPacketHeaderSize;
+    for (int i = 0; i < 3; ++i) {
+        off += 2u + static_cast<std::size_t>(feed::endian::load_be16(bad.data() + off));
+    }
+    bad[off + 2 + 21] = std::byte{'Z'};
+
+    feed::FeedHandler handler(1);
+    int emitted = 0;
+    g_alloc_count.store(0, std::memory_order_relaxed);
+    g_track_allocs.store(true, std::memory_order_relaxed);
+    const auto r_bad = handler.process_datagram(
+        bad.data(), pkt_len, [&](const feed::OrderCommand&) noexcept { ++emitted; });
+    CHECK(r_bad.parse_status == feed::ParseStatus::InvalidField);
+    CHECK(!r_bad.framing_valid);
+    CHECK(emitted == 0);
+    CHECK(handler.tracker().expected_seq() == 1);
+    CHECK(!handler.tracker().has_gaps());
+    CHECK(handler.parse_errors() == 1);
+
+    // Same atomic guarantee for gap-opening packet (first_seq=10, bad trailing byte).
+    b.reset(10);
+    CHECK(b.append(cmds[1]));
+    const std::size_t gap_len = b.finalize();
+    std::memcpy(bad.data(), b.data(), gap_len);
+    bad[gap_len] = std::byte{0xFF};
+    const auto r_gap_bad = handler.process_datagram(
+        bad.data(), gap_len + 1, [&](const feed::OrderCommand&) noexcept { ++emitted; });
+    CHECK(r_gap_bad.parse_status == feed::ParseStatus::InvalidMessageLength);
+    CHECK(emitted == 0);
+    CHECK(handler.tracker().expected_seq() == 1);
+    CHECK(!handler.tracker().has_gaps());
+
+    // Valid packet accepted in one pass; duplicate from Feed B skipped without decoding.
+    b.reset(1);
+    CHECK(b.append(cmds[0]) && b.append(cmds[1]));
+    const std::size_t ok_len = b.finalize();
+    const auto r_ok = handler.process_datagram(
+        b.data(), ok_len, [&](const feed::OrderCommand&) noexcept { ++emitted; });
+    CHECK(r_ok.parse_status == feed::ParseStatus::Ok);
+    CHECK(r_ok.framing_valid);
+    CHECK(emitted == 2);
+    CHECK(handler.tracker().expected_seq() == 3);
+
+    const auto r_dup = handler.process_datagram(
+        b.data(), ok_len, [&](const feed::OrderCommand&) noexcept { ++emitted; });
+    g_track_allocs.store(false, std::memory_order_relaxed);
+    CHECK(r_dup.seq.status == feed::SeqStatus::Duplicate);
+    CHECK(emitted == 2);
+    CHECK(g_alloc_count.load(std::memory_order_relaxed) == 0);
+}
+
+void test_tcp_recovery_pipelining_retry_reconnect() {
+    feed::net::SocketRuntime runtime;
+    CHECK(runtime.ok());
+
+    const auto session = feed::wire::make_session("PIPE00001");
+    feed::recovery::ReplayStore store(64);
+    feed::sim::TickGenerator gen(40, 0xAABBCCDDULL);
+    std::vector<feed::OrderCommand> truth;
+    while (gen.has_next()) {
+        const auto c = gen.next();
+        truth.push_back(c);
+        CHECK(store.record_command(c));
+    }
+
+    feed::recovery::TcpRecoveryServer server(store, session);
+    CHECK(server.start("127.0.0.1", 0));
+    const uint16_t port = server.bound_port();
+
+    feed::recovery::RecoveryClientConfig cfg{};
+    cfg.max_in_flight = 4;
+    cfg.max_retries = 2;
+    cfg.request_timeout_ms = 200;
+    cfg.retry_delay_ms = 5;
+    cfg.initial_backoff_ms = 5;
+    cfg.max_backoff_ms = 40;
+    cfg.auto_reconnect = true;
+
+    feed::recovery::TcpRecoveryClient client(session, cfg);
+    uint64_t clock_ms = 1000;
+    CHECK(client.connect("127.0.0.1", port, clock_ms));
+
+    feed::net::Poller poller;
+    std::uintptr_t reg_h = client.raw_handle();
+    uint32_t reg_ev = client.desired_poll_events();
+    CHECK(poller.add(reg_h, reg_ev, 1));
+
+    auto sync = [&]() {
+        const std::uintptr_t cur = client.raw_handle();
+        if (cur == feed::net::kInvalidSocketHandle) {
+            if (reg_h != feed::net::kInvalidSocketHandle && reg_ev != 0) {
+                (void)poller.remove(reg_h);
+            }
+            reg_h = feed::net::kInvalidSocketHandle;
+            reg_ev = 0;
+            return;
+        }
+        const uint32_t want = client.desired_poll_events();
+        if (cur != reg_h) {
+            if (reg_h != feed::net::kInvalidSocketHandle && reg_ev != 0) {
+                (void)poller.remove(reg_h);
+            }
+            (void)poller.add(cur, want, 1);
+            reg_h = cur;
+            reg_ev = want;
+        } else if (want != reg_ev) {
+            (void)poller.modify(cur, want, 1);
+            reg_ev = want;
+        }
+    };
+
+    std::vector<uint64_t> got_seqs;
+    auto pump = [&](int ms_budget) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms_budget);
+        while (std::chrono::steady_clock::now() < deadline && client.busy()) {
+            server.poll_once(1);
+            clock_ms += 1;
+            client.maintain(clock_ms);
+            sync();
+            std::array<feed::net::ReadyEvent, 2> evs{};
+            const int n = poller.wait(evs, 1);
+            if (n > 0) {
+                client.poll_step(evs[0].events, [&](uint64_t seq, const std::byte*, std::size_t) noexcept {
+                    got_seqs.push_back(seq);
+                }, clock_ms);
+                sync();
+            }
+        }
+    };
+
+    // 1. Pipelined batch of 4 disjoint gaps.
+    CHECK(client.enqueue_gap(feed::GapRange{1, 5}));
+    CHECK(client.enqueue_gap(feed::GapRange{10, 14}));
+    CHECK(client.enqueue_gap(feed::GapRange{20, 24}));
+    CHECK(client.enqueue_gap(feed::GapRange{30, 34}));
+    // Wait until connected first if connect was async.
+    while (client.state() == feed::recovery::ClientState::Connecting) {
+        server.poll_once(1);
+        std::array<feed::net::ReadyEvent, 2> evs{};
+        if (poller.wait(evs, 1) > 0) {
+            client.poll_step(evs[0].events, [](uint64_t, const std::byte*, std::size_t) noexcept {}, clock_ms);
+            sync();
+        }
+    }
+    client.flush_pending_requests(clock_ms);
+    sync();
+    CHECK(client.stats().max_in_flight_seen == 4);
+    pump(1500);
+    CHECK(got_seqs.size() == 20);
+    CHECK(client.stats().replays_done == 4);
+
+    // 2. Transient OutOfRange retry: request [41..42] before server publishes it.
+    got_seqs.clear();
+    CHECK(client.enqueue_gap(feed::GapRange{41, 42}));
+    client.flush_pending_requests(clock_ms);
+    sync();
+    const auto err_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (client.stats().replays_errored == 0 && std::chrono::steady_clock::now() < err_deadline) {
+        server.poll_once(1);
+        std::array<feed::net::ReadyEvent, 2> evs{};
+        if (poller.wait(evs, 1) > 0) {
+            client.poll_step(evs[0].events, [&](uint64_t seq, const std::byte*, std::size_t) noexcept {
+                got_seqs.push_back(seq);
+            }, clock_ms);
+        }
+    }
+    CHECK(client.stats().replays_errored == 1);
+    CHECK(client.stats().retries_scheduled >= 1);
+
+    // Now publish seq 41..42 and let maintain() retry cleanly.
+    feed::OrderCommand c41 = truth[0];
+    c41.seq_num = 41;
+    feed::OrderCommand c42 = truth[0];
+    c42.seq_num = 42;
+    CHECK(store.record_command(c41));
+    CHECK(store.record_command(c42));
+    clock_ms += 20;
+    pump(1500);
+    CHECK(got_seqs.size() == 2);
+    CHECK(got_seqs[0] == 41 && got_seqs[1] == 42);
+
+    // 3. Reconnect with exponential backoff after server restart on the same port.
+    got_seqs.clear();
+    server.stop();
+    CHECK(server.start("127.0.0.1", port));
+    // Trigger EOF / transport failure on the old connection and recover [35..39].
+    CHECK(client.enqueue_gap(feed::GapRange{35, 39}));
+    client.flush_pending_requests(clock_ms);
+    const auto reconn_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (got_seqs.size() < 5 && std::chrono::steady_clock::now() < reconn_deadline) {
+        server.poll_once(1);
+        clock_ms += 10;
+        client.maintain(clock_ms);
+        sync();
+        if (reg_h != feed::net::kInvalidSocketHandle) {
+            std::array<feed::net::ReadyEvent, 2> evs{};
+            if (poller.wait(evs, 1) > 0) {
+                client.poll_step(evs[0].events, [&](uint64_t seq, const std::byte*, std::size_t) noexcept {
+                    got_seqs.push_back(seq);
+                }, clock_ms);
+                sync();
+            }
+        }
+    }
+    CHECK(client.stats().reconnect_attempts >= 1);
+    CHECK(client.stats().reconnect_successes >= 1);
+    CHECK(got_seqs.size() == 5);
+    CHECK(got_seqs[0] == 35 && got_seqs[4] == 39);
+}
+
+void test_itch50_and_pcap_decoding() {
+    // Verify official NASDAQ ITCH 5.0 message sizes across all 23 message types.
+    CHECK(feed::itch50::expected_message_size('S') == 12);
+    CHECK(feed::itch50::expected_message_size('R') == 39);
+    CHECK(feed::itch50::expected_message_size('H') == 25);
+    CHECK(feed::itch50::expected_message_size('Y') == 20);
+    CHECK(feed::itch50::expected_message_size('L') == 26);
+    CHECK(feed::itch50::expected_message_size('V') == 35);
+    CHECK(feed::itch50::expected_message_size('W') == 12);
+    CHECK(feed::itch50::expected_message_size('K') == 28);
+    CHECK(feed::itch50::expected_message_size('J') == 35);
+    CHECK(feed::itch50::expected_message_size('h') == 21);
+    CHECK(feed::itch50::expected_message_size('A') == 36);
+    CHECK(feed::itch50::expected_message_size('F') == 40);
+    CHECK(feed::itch50::expected_message_size('E') == 31);
+    CHECK(feed::itch50::expected_message_size('C') == 36);
+    CHECK(feed::itch50::expected_message_size('X') == 23);
+    CHECK(feed::itch50::expected_message_size('D') == 19);
+    CHECK(feed::itch50::expected_message_size('U') == 35);
+    CHECK(feed::itch50::expected_message_size('P') == 44);
+    CHECK(feed::itch50::expected_message_size('Q') == 40);
+    CHECK(feed::itch50::expected_message_size('B') == 19);
+    CHECK(feed::itch50::expected_message_size('I') == 50);
+    CHECK(feed::itch50::expected_message_size('N') == 20);
+    CHECK(feed::itch50::expected_message_size('O') == 49);
+
+    constexpr uint64_t kTs48 = 34200'123'456'789ULL;  // > 2^32, tests full 48-bit BE timestamp
+    std::array<std::byte, feed::itch50::kMaxMessageSize> buf{};
+    feed::OrderCommand out{};
+    feed::itch50::DecodeMeta meta{};
+
+    // 'F' Add Order with MPID attribution.
+    feed::OrderCommand add{};
+    add.stock_locate = 1;
+    add.tracking_number = 7;
+    add.timestamp_ns = kTs48;
+    add.order_ref = 0x0102030405060708ULL;
+    add.side = feed::Side::Buy;
+    add.shares = 500;
+    add.stock = feed::make_stock("AAPL");
+    add.price = 1842500u;
+    const std::size_t flen = feed::itch50::encode_add_order(buf.data(), buf.size(), add, true, {'M', 'M', 'I', 'D'});
+    CHECK(flen == 40);
+    CHECK(feed::itch50::decode_message(buf.data(), flen, 1, out, &meta) == feed::itch50::DecodeStatus::Ok);
+    CHECK(out.timestamp_ns == kTs48);
+    CHECK(out.order_ref == add.order_ref);
+    CHECK(out.price == add.price);
+    CHECK(out.shares == add.shares);
+    CHECK(meta.has_mpid && meta.mpid[0] == 'M' && meta.mpid[3] == 'D');
+
+    // 'C' Executed with Price.
+    feed::OrderCommand exec = add;
+    exec.shares = 100;
+    exec.match_number = 99999ULL;
+    exec.price = 1842600u;
+    const std::size_t clen = feed::itch50::encode_order_execute(buf.data(), buf.size(), exec, true, 'Y');
+    CHECK(clen == 36);
+    CHECK(feed::itch50::decode_message(buf.data(), clen, 2, out, &meta) == feed::itch50::DecodeStatus::Ok);
+    CHECK(out.kind == feed::MsgKind::Execute && out.price == 1842600u && meta.is_exec_with_price && meta.printable == 'Y');
+
+    // 'D' Order Delete maps cleanly to Cancel with shares == 0.
+    const std::size_t dlen = feed::itch50::encode_order_delete(buf.data(), buf.size(), add);
+    CHECK(dlen == 19);
+    CHECK(feed::itch50::decode_message(buf.data(), dlen, 3, out, &meta) == feed::itch50::DecodeStatus::Ok);
+    CHECK(out.kind == feed::MsgKind::Cancel && out.shares == 0 && meta.is_delete);
+
+    // Non-order 'I' (NOII, 50B) is Skipped cleanly.
+    std::memset(buf.data(), 0, 50);
+    buf[0] = std::byte{'I'};
+    CHECK(feed::itch50::decode_message(buf.data(), 50, 4, out, &meta) == feed::itch50::DecodeStatus::Skipped);
+
+    // VLAN-tagged Ethernet II + IPv4 + UDP -> MoldUDP64 ITCH 5.0 extraction.
+    std::array<std::byte, 256> mold{};
+    feed::wire::write_header(mold.data(), feed::wire::make_session("VLANITCH50"), 1, 1);
+    feed::endian::store_be16(mold.data() + 20, static_cast<uint16_t>(dlen));
+    (void)feed::itch50::encode_order_delete(mold.data() + 22, 19, add);
+    const std::size_t mold_len = 22 + dlen;
+
+    std::array<std::byte, 512> eth{};
+    const std::size_t raw_len = feed::itch50::encode_ethernet_ipv4_udp(
+        eth.data(), eth.size(), std::span<const std::byte>{mold.data(), mold_len},
+        0x0A010203u, 0xEFFF0A01u, 12345, 31001);
+    CHECK(raw_len > 0);
+    // Insert a 4-byte 802.1Q VLAN tag (0x8100, VID=42) right after src MAC (offset 12).
+    std::array<std::byte, 512> vlan_eth{};
+    std::memcpy(vlan_eth.data(), eth.data(), 12);
+    feed::endian::store_be16(vlan_eth.data() + 12, 0x8100u);
+    feed::endian::store_be16(vlan_eth.data() + 14, 42u);
+    std::memcpy(vlan_eth.data() + 16, eth.data() + 12, raw_len - 12);
+
+    feed::itch50::UdpPayloadView udp{};
+    CHECK(feed::itch50::extract_ethernet_ipv4_udp(vlan_eth.data(), raw_len + 4, udp));
+    CHECK(udp.dst_port == 31001);
+    CHECK(udp.payload.size() == mold_len);
+
+    feed::PacketHeader hdr{};
+    feed::itch50::StreamStats st{};
+    int seen = 0;
+    CHECK(feed::itch50::decode_moldudp64_packet(
+        udp.payload.data(), udp.payload.size(), hdr, st,
+        [&](const feed::OrderCommand& c, const feed::itch50::DecodeMeta& m) noexcept {
+            CHECK(c.kind == feed::MsgKind::Cancel && c.shares == 0 && m.is_delete && c.timestamp_ns == kTs48);
+            ++seen;
+        }) == feed::itch50::DecodeStatus::Ok);
+    CHECK(seen == 1 && st.delete_d == 1 && st.malformed == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1037,6 +1368,9 @@ int main() {
     RUN_TEST(test_tcp_recovery_end_to_end);
     RUN_TEST(test_multicast_loopback);
     RUN_TEST(test_randomized_seq_reorder_ab_fuzz);
+    RUN_TEST(test_feed_handler_single_pass_atomicity);
+    RUN_TEST(test_tcp_recovery_pipelining_retry_reconnect);
+    RUN_TEST(test_itch50_and_pcap_decoding);
 
     std::printf("\nSummary: %d tests run, %d failure(s)\n", g_tests_run, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -10,6 +10,7 @@
 #include "consistent_tick_generator.hpp"
 #include "feed/ab_arbitrator.hpp"
 #include "feed/checksum.hpp"
+#include "feed/itch50.hpp"
 #include "feed/lob_adapter.hpp"
 #include "feed/myalloc_memory.hpp"
 #include "feed/protocol.hpp"
@@ -443,6 +444,52 @@ void test_udp_recv_batch() {
     CHECK(total_got == kCount);
 }
 
+void test_itch50_to_lob_delete_and_mpid() {
+    auto adapter = feed::mem::make_myalloc_unique<feed::integration::ItchToLobAdapter>(
+        std::size_t{256}, uint16_t{1}, 100u, lob::Price{0});
+    auto book = feed::mem::make_myalloc_unique<lob::FlatTickOrderBook<65536, lob::SwissOrderMap>>(
+        lob::Price{0}, std::size_t{256});
+    lob::CountingSink sink;
+    std::array<std::byte, feed::itch50::kMaxMessageSize> buf{};
+    feed::OrderCommand decoded{};
+    feed::itch50::DecodeMeta meta{};
+
+    feed::OrderCommand add{};
+    add.stock_locate = 1;
+    add.timestamp_ns = 34200'000'000'001ULL;
+    add.order_ref = 0xDEAD'BEEF'0000'0001ULL;
+    add.side = feed::Side::Buy;
+    add.shares = 500;
+    add.stock = feed::make_stock("AAPL");
+    add.price = 1850000u;
+
+    const std::size_t n_f = feed::itch50::encode_add_order(buf.data(), buf.size(), add, true, {'G', 'S', 'C', 'O'});
+    CHECK(feed::itch50::decode_message(buf.data(), n_f, 1, decoded, &meta) == feed::itch50::DecodeStatus::Ok);
+    CHECK(meta.has_mpid);
+    adapter->translate(decoded, [&](const lob::OrderCommand& lc) noexcept { book->process(lc, sink); });
+    CHECK(book->active_orders() == 1);
+    CHECK(book->top_of_book().bid_qty == 500);
+
+    // Partial 'C' (Order Executed with Price): leaves 300 shares resting.
+    feed::OrderCommand exec = add;
+    exec.shares = 200;
+    exec.price = 1850100u;
+    exec.match_number = 77;
+    const std::size_t n_c = feed::itch50::encode_order_execute(buf.data(), buf.size(), exec, true, 'Y');
+    CHECK(feed::itch50::decode_message(buf.data(), n_c, 2, decoded, &meta) == feed::itch50::DecodeStatus::Ok);
+    adapter->translate(decoded, [&](const lob::OrderCommand& lc) noexcept { book->process(lc, sink); });
+    CHECK(book->active_orders() == 1);
+    CHECK(book->top_of_book().bid_qty == 300);
+
+    // Full 'D' (Order Delete): removes remaining 300 shares cleanly.
+    const std::size_t n_d = feed::itch50::encode_order_delete(buf.data(), buf.size(), add);
+    CHECK(feed::itch50::decode_message(buf.data(), n_d, 3, decoded, &meta) == feed::itch50::DecodeStatus::Ok);
+    adapter->translate(decoded, [&](const lob::OrderCommand& lc) noexcept { book->process(lc, sink); });
+    CHECK(book->active_orders() == 0);
+    CHECK(sink.rejected == 0);
+    CHECK(book->validate_invariants().ok);
+}
+
 }  // namespace
 
 int main() {
@@ -453,6 +500,7 @@ int main() {
     RUN_TEST(test_consistent_exchange_l3_parity);
     RUN_TEST(test_consistent_crossing_match_parity);
     RUN_TEST(test_udp_recv_batch);
+    RUN_TEST(test_itch50_to_lob_delete_and_mpid);
     std::printf("\nSummary: %d full-stack tests run, %d failure(s)\n", g_tests, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -437,13 +437,18 @@ int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_co
         return 1;
     }
 
+    auto now_ms = []() noexcept -> uint64_t {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
     feed::recovery::TcpRecoveryClient tcp_client(session);
-    if (!tcp_client.connect("127.0.0.1", tcp_server.bound_port())) {
+    if (!tcp_client.connect("127.0.0.1", tcp_server.bound_port(), now_ms())) {
         std::fprintf(stderr, "Failed to connect TCP recovery client\n");
         return 1;
     }
     uint32_t tcp_reg_events = tcp_client.desired_poll_events();
-    if (!poller.add(tcp_client.raw_handle(), tcp_reg_events, kTagTcp)) {
+    std::uintptr_t tcp_reg_handle = tcp_client.raw_handle();
+    if (!poller.add(tcp_reg_handle, tcp_reg_events, kTagTcp)) {
         std::fprintf(stderr, "Failed to add TCP socket to Poller\n");
         return 1;
     }
@@ -694,18 +699,40 @@ int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_co
     bool gap_timer_armed = false;
 
     auto sync_tcp = [&]() {
-        if (tcp_client.raw_handle() == feed::net::kInvalidSocketHandle) return;
+        const std::uintptr_t cur_handle = tcp_client.raw_handle();
+        if (cur_handle == feed::net::kInvalidSocketHandle) {
+            if (tcp_reg_handle != feed::net::kInvalidSocketHandle && tcp_reg_events != 0) {
+                (void)poller.remove(tcp_reg_handle);
+            }
+            tcp_reg_handle = feed::net::kInvalidSocketHandle;
+            tcp_reg_events = 0;
+            return;
+        }
         const uint32_t want = tcp_client.desired_poll_events();
         if (want == 0 && tcp_reg_events != 0) {
-            (void)poller.remove(tcp_client.raw_handle());
+            (void)poller.remove(tcp_reg_handle);
+            tcp_reg_handle = feed::net::kInvalidSocketHandle;
             tcp_reg_events = 0;
+        } else if (cur_handle != tcp_reg_handle) {
+            if (tcp_reg_handle != feed::net::kInvalidSocketHandle && tcp_reg_events != 0) {
+                (void)poller.remove(tcp_reg_handle);
+            }
+            if (poller.add(cur_handle, want, kTagTcp)) {
+                tcp_reg_handle = cur_handle;
+                tcp_reg_events = want;
+            } else {
+                tcp_reg_handle = feed::net::kInvalidSocketHandle;
+                tcp_reg_events = 0;
+            }
         } else if (want != tcp_reg_events) {
-            (void)poller.modify(tcp_client.raw_handle(), want, kTagTcp);
+            (void)poller.modify(cur_handle, want, kTagTcp);
             tcp_reg_events = want;
         }
     };
 
     auto schedule_recovery = [&]() {
+        const uint64_t t_ms = now_ms();
+        tcp_client.maintain(t_ms);
         const auto pending = arb.tracker().pending_gaps();
         if (pending.empty()) {
             gap_timer_armed = false;
@@ -718,10 +745,12 @@ int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_co
             if (!gap_timer_armed) {
                 first_gap_seen = now;
                 gap_timer_armed = true;
+                sync_tcp();
                 return;
             }
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - first_gap_seen)
                     .count() < static_cast<int64_t>(cfg.recovery_grace_ms)) {
+                sync_tcp();
                 return;
             }
         }
@@ -729,7 +758,7 @@ int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_co
         for (const auto& g : pending) {
             (void)tcp_client.enqueue_gap(g);
         }
-        tcp_client.flush_pending_requests();
+        tcp_client.flush_pending_requests(t_ms);
         sync_tcp();
     };
 
@@ -774,7 +803,8 @@ int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_co
                     ev.events,
                     [&](uint64_t seq, const std::byte* msg, std::size_t len) noexcept {
                         (void)arb.handler().process_recovered_message(seq, msg, len, submit_cmd);
-                    });
+                    },
+                    now_ms());
                 flush_ring();
                 current_from_recovery = false;
             }
@@ -902,8 +932,9 @@ int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_co
         std::printf(" | B(wins=%" PRIu64 " dup=%" PRIu64 " fill=%" PRIu64 ")",
                     lb.wins, lb.duplicates, lb.gap_fills);
     }
-    std::printf(" | TCP(req=%" PRIu64 " recov=%" PRIu64 " err=%" PRIu64 ")\n",
-                cs.requests_sent, cs.messages_recovered, cs.replays_errored);
+    std::printf(" | TCP(req=%" PRIu64 " recov=%" PRIu64 " max_if=%" PRIu64 " err=%" PRIu64 " reconn=%" PRIu64 ")\n",
+                cs.requests_sent, cs.messages_recovered, cs.max_in_flight_seen,
+                cs.replays_errored, cs.reconnect_attempts);
     if (cfg.hot_checksum) {
         std::printf("Ordered FNV-1a 64 : ref=0x%016" PRIx64 " rx=0x%016" PRIx64 " [%s]\n",
                     tx_sum.ref_stream_checksum, ordered_stream.value(),

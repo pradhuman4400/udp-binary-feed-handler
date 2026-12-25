@@ -325,97 +325,117 @@ private:
     void process_client(std::size_t idx) noexcept {
         ClientSlot& c = clients_[idx];
 
-        // Drain incoming ReplayRequest frames when no replay cursor is active.
-        while (!c.replay_active && c.rx_len > 0) {
-            const ParsedFrame frame = parse_recovery_frame(c.rx.data(), c.rx_len);
-            if (frame.status == FrameStatus::NeedMoreData) {
-                break;
-            }
-            if (frame.status == FrameStatus::InvalidFrame ||
-                frame.type != RecoveryMsgType::ReplayRequest) {
-                ++stats_.invalid_frames;
-                close_client(idx);
-                return;
-            }
-
-            const ReplayRequest req = frame.request;
-            const bool bad_session = (req.session != session_);
-            const bool bad_range_syntax =
-                (req.first_seq == 0 || req.count == 0 ||
-                 (req.count - 1) > std::numeric_limits<uint64_t>::max() - req.first_seq);
-            const bool out_of_range =
-                (!bad_range_syntax && (req.first_seq + (req.count - 1) > store_.published()));
-            if ((bad_session || bad_range_syntax || out_of_range) &&
-                c.tx.size() - c.tx_len < kMaxReplayErrorFrame) {
-                break;
-            }
-
-            const std::size_t rem = c.rx_len - frame.bytes_consumed;
-            if (rem > 0) {
-                std::memmove(c.rx.data(), c.rx.data() + frame.bytes_consumed, rem);
-            }
-            c.rx_len = rem;
-
-            if (bad_session) {
-                queue_error(c, req.first_seq, req.count, RecoveryErrorCode::UnknownSession);
-                break;
-            }
-            if (bad_range_syntax) {
-                queue_error(c, req.first_seq, req.count, RecoveryErrorCode::InvalidRequest);
-                break;
-            }
-            if (out_of_range) {
-                queue_error(c, req.first_seq, req.count, RecoveryErrorCode::OutOfRange);
-                break;
-            }
-
-            c.replay_active = true;
-            c.req_first_seq = req.first_seq;
-            c.next_seq = req.first_seq;
-            c.remaining = req.count;
-            c.delivered = 0;
-            ++stats_.requests_served;
-        }
-
-        // Stream active replay messages into tx_buf.
-        while (c.replay_active) {
-            if (c.remaining == 0) {
-                if (c.tx.size() - c.tx_len < kMaxReplayDoneFrame) {
+        // Loop so pipelined ReplayRequest frames drain back-to-back in one poll cycle
+        // while still respecting kTxCap backpressure.
+        for (std::size_t iter = 0; iter < 64; ++iter) {
+            // Drain next ReplayRequest frame when no replay cursor is active.
+            if (!c.replay_active && c.rx_len > 0) {
+                const ParsedFrame frame = parse_recovery_frame(c.rx.data(), c.rx_len);
+                if (frame.status == FrameStatus::NeedMoreData) {
                     break;
                 }
-                const std::size_t n = encode_replay_done(
+                if (frame.status == FrameStatus::InvalidFrame ||
+                    frame.type != RecoveryMsgType::ReplayRequest) {
+                    ++stats_.invalid_frames;
+                    close_client(idx);
+                    return;
+                }
+
+                const ReplayRequest req = frame.request;
+                const bool bad_session = (req.session != session_);
+                const bool bad_range_syntax =
+                    (req.first_seq == 0 || req.count == 0 ||
+                     (req.count - 1) > std::numeric_limits<uint64_t>::max() - req.first_seq);
+                const bool out_of_range =
+                    (!bad_range_syntax && (req.first_seq + (req.count - 1) > store_.published()));
+                if ((bad_session || bad_range_syntax || out_of_range) &&
+                    c.tx.size() - c.tx_len < kMaxReplayErrorFrame) {
+                    break;
+                }
+
+                const std::size_t rem = c.rx_len - frame.bytes_consumed;
+                if (rem > 0) {
+                    std::memmove(c.rx.data(), c.rx.data() + frame.bytes_consumed, rem);
+                }
+                c.rx_len = rem;
+
+                if (bad_session) {
+                    queue_error(c, req.first_seq, req.count, RecoveryErrorCode::UnknownSession);
+                    continue;
+                }
+                if (bad_range_syntax) {
+                    queue_error(c, req.first_seq, req.count, RecoveryErrorCode::InvalidRequest);
+                    continue;
+                }
+                if (out_of_range) {
+                    queue_error(c, req.first_seq, req.count, RecoveryErrorCode::OutOfRange);
+                    continue;
+                }
+
+                c.replay_active = true;
+                c.req_first_seq = req.first_seq;
+                c.next_seq = req.first_seq;
+                c.remaining = req.count;
+                c.delivered = 0;
+                ++stats_.requests_served;
+            }
+
+            if (!c.replay_active) {
+                break;
+            }
+
+            bool tx_full = false;
+            bool finished_request = false;
+            // Stream active replay messages into tx_buf.
+            while (c.replay_active) {
+                if (c.remaining == 0) {
+                    if (c.tx.size() - c.tx_len < kMaxReplayDoneFrame) {
+                        tx_full = true;
+                        break;
+                    }
+                    const std::size_t n = encode_replay_done(
+                        c.tx.data() + c.tx_len, c.tx.size() - c.tx_len,
+                        ReplayDone{c.req_first_seq, c.delivered});
+                    c.tx_len += n;
+                    c.replay_active = false;
+                    finished_request = true;
+                    break;
+                }
+
+                const auto msg = store_.lookup(c.next_seq);
+                if (msg.empty()) {
+                    if (c.tx.size() - c.tx_len < kMaxReplayErrorFrame) {
+                        tx_full = true;
+                        break;
+                    }
+                    queue_error(c, c.next_seq, c.remaining, RecoveryErrorCode::OutOfRange);
+                    c.replay_active = false;
+                    finished_request = true;
+                    break;
+                }
+
+                if (c.tx.size() - c.tx_len < kMaxSequencedDataFrame) {
+                    tx_full = true;
+                    break;
+                }
+                const std::size_t n = encode_sequenced_data(
                     c.tx.data() + c.tx_len, c.tx.size() - c.tx_len,
-                    ReplayDone{c.req_first_seq, c.delivered});
-                c.tx_len += n;
-                c.replay_active = false;
-                break;
-            }
-
-            const auto msg = store_.lookup(c.next_seq);
-            if (msg.empty()) {
-                if (c.tx.size() - c.tx_len < kMaxReplayErrorFrame) {
+                    c.next_seq, msg.data(), msg.size());
+                if (n == 0) {
+                    c.replay_active = false;
+                    finished_request = true;
                     break;
                 }
-                queue_error(c, c.next_seq, c.remaining, RecoveryErrorCode::OutOfRange);
-                c.replay_active = false;
-                break;
+                c.tx_len += n;
+                ++c.next_seq;
+                --c.remaining;
+                ++c.delivered;
+                ++stats_.messages_replayed;
             }
 
-            if (c.tx.size() - c.tx_len < kMaxSequencedDataFrame) {
+            if (tx_full || !finished_request) {
                 break;
             }
-            const std::size_t n = encode_sequenced_data(
-                c.tx.data() + c.tx_len, c.tx.size() - c.tx_len,
-                c.next_seq, msg.data(), msg.size());
-            if (n == 0) {
-                c.replay_active = false;
-                break;
-            }
-            c.tx_len += n;
-            ++c.next_seq;
-            --c.remaining;
-            ++c.delivered;
-            ++stats_.messages_replayed;
         }
 
         if (c.tx_pos < c.tx_len) {

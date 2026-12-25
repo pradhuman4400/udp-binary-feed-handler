@@ -30,11 +30,13 @@ jobs:
       - name: Check core targets (C++23, strict -Werror, epoll + recvmmsg + SO_BUSY_POLL)
         run: |
           make -j"$(nproc)" CC="${{ matrix.compiler.cc }}" CXX="${{ matrix.compiler.cxx }}" STD=c++23 \
-            build/test_feed build/replay_driver build/pipeline_demo build/bench_feed
+            build/test_feed build/replay_driver build/pipeline_demo build/itch50_replay build/bench_feed
           ./build/test_feed
           ./build/replay_driver --messages 50000 --msgs-per-packet 10 --verify-expected 0xdf1d148553322a33
           ./build/replay_driver --messages 50000 --msgs-per-packet 10 --drop-every 500
           ./build/pipeline_demo --messages 20000 --ab --drop-a 100 --drop-b 200 --reorder-every 50 --dup-every 75 --recovery-grace-ms 2
+          ./build/itch50_replay --write-sample build/sample.itch --sample-messages 10000 --file build/sample.itch
+          ./build/itch50_replay --write-sample build/sample.pcap --sample-messages 10000 --pcap build/sample.pcap
 
       - name: Build & verify C++20 fallback (__builtin_bswap*)
         run: |
@@ -65,3 +67,4 @@ jobs:
           ./build/full_stack_demo --mode consistent --busy-spin-iters 0 --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
           ./build/full_stack_demo --mode match --busy-spin-iters 0 --messages 50000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
           ./build/full_stack_demo --mode consistent --ring batched --map direct --busy-spin-iters 0 --messages 20000 --drop-a 200 --drop-b 400 --reorder-every 80 --dup-every 100
+          ./build/multicore_stack_demo --messages 20000 --symbols 8 --shards 2 --busy-spin-iters 0

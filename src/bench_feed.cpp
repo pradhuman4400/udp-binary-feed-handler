@@ -288,7 +288,7 @@ void bench_packet_decode(double ghz, std::size_t iters) {
         const uint64_t t1 = tsc_end();
         samples[i] = t1 - t0;
     }
-    print_row("FeedHandler (10 msgs)", summarize(samples), ghz);
+    print_row("FeedHandler 1-pass (10)", summarize(samples), ghz);
     do_not_optimize(sink);
 }
 
