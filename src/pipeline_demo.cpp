@@ -319,6 +319,7 @@ int main(int argc, char** argv) {
     feed::recovery::TcpRecoveryClient tcp_client(session);
     uint32_t tcp_reg_events = 0;
     std::uintptr_t tcp_reg_handle = feed::net::kInvalidSocketHandle;
+    uint64_t tcp_reg_gen = 0;
     auto now_ms = []() noexcept -> uint64_t {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -330,6 +331,7 @@ int main(int argc, char** argv) {
         }
         tcp_reg_events = tcp_client.desired_poll_events();
         tcp_reg_handle = tcp_client.raw_handle();
+        tcp_reg_gen = tcp_client.socket_generation();
         if (tcp_reg_events != 0 &&
             tcp_reg_handle != feed::net::kInvalidSocketHandle &&
             !poller.add(tcp_reg_handle, tcp_reg_events, kTagTcp)) {
@@ -492,11 +494,13 @@ int main(int argc, char** argv) {
             return;
         }
         const std::uintptr_t cur_handle = tcp_client.raw_handle();
+        const uint64_t cur_gen = tcp_client.socket_generation();
         if (cur_handle == feed::net::kInvalidSocketHandle) {
             if (tcp_reg_handle != feed::net::kInvalidSocketHandle && tcp_reg_events != 0) {
                 (void)poller.remove(tcp_reg_handle);
             }
             tcp_reg_handle = feed::net::kInvalidSocketHandle;
+            tcp_reg_gen = cur_gen;
             tcp_reg_events = 0;
             return;
         }
@@ -506,16 +510,19 @@ int main(int argc, char** argv) {
                 (void)poller.remove(tcp_reg_handle);
                 tcp_reg_events = 0;
                 tcp_reg_handle = feed::net::kInvalidSocketHandle;
+                tcp_reg_gen = cur_gen;
             }
-        } else if (cur_handle != tcp_reg_handle) {
+        } else if (cur_handle != tcp_reg_handle || cur_gen != tcp_reg_gen) {
             if (tcp_reg_handle != feed::net::kInvalidSocketHandle && tcp_reg_events != 0) {
                 (void)poller.remove(tcp_reg_handle);
             }
             if (poller.add(cur_handle, want, kTagTcp)) {
                 tcp_reg_handle = cur_handle;
+                tcp_reg_gen = cur_gen;
                 tcp_reg_events = want;
             } else {
                 tcp_reg_handle = feed::net::kInvalidSocketHandle;
+                tcp_reg_gen = cur_gen;
                 tcp_reg_events = 0;
             }
         } else if (want != tcp_reg_events) {

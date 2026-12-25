@@ -90,6 +90,7 @@ public:
 
     void close() noexcept {
         sock_.close();
+        ++socket_gen_;
         state_ = ClientState::Disconnected;
         rx_len_ = 0;
         tx_pos_ = 0;
@@ -244,6 +245,7 @@ public:
 
     [[nodiscard]] ClientState state() const noexcept { return state_; }
     [[nodiscard]] std::uintptr_t raw_handle() const noexcept { return sock_.raw_handle(); }
+    [[nodiscard]] uint64_t socket_generation() const noexcept { return socket_gen_; }
     [[nodiscard]] bool busy() const noexcept {
         return in_flight_count_ > 0 || queue_count_ > 0 || tx_pos_ < tx_len_;
     }
@@ -275,6 +277,7 @@ private:
 
     [[nodiscard]] bool begin_connect(uint64_t now_ms, bool is_reconnect) noexcept {
         sock_.close();
+        ++socket_gen_;
         rx_len_ = 0;
         tx_pos_ = 0;
         tx_len_ = 0;
@@ -308,6 +311,7 @@ private:
 
     void handle_transport_failure(uint64_t now_ms) noexcept {
         sock_.close();
+        ++socket_gen_;
         rx_len_ = 0;
         tx_pos_ = 0;
         tx_len_ = 0;
@@ -538,6 +542,7 @@ private:
     uint64_t next_reconnect_ms_{0};
     uint64_t current_backoff_ms_{5};
     net::TcpSocket sock_{};
+    uint64_t socket_gen_{0};
     ClientState state_{ClientState::Disconnected};
     std::array<std::byte, kRxCap> rx_{};
     std::size_t rx_len_{0};

@@ -506,6 +506,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::uintptr_t tcp_reg_handle = tcp_client.raw_handle();
+    uint64_t tcp_reg_gen = tcp_client.socket_generation();
     uint32_t tcp_reg_events = tcp_client.desired_poll_events();
     (void)poller.add(tcp_reg_handle, tcp_reg_events, kTagTcp);
 
@@ -628,21 +629,24 @@ int main(int argc, char** argv) {
 
     auto sync_tcp = [&]() {
         const std::uintptr_t cur = tcp_client.raw_handle();
+        const uint64_t cur_gen = tcp_client.socket_generation();
         if (cur == feed::net::kInvalidSocketHandle) {
             if (tcp_reg_handle != feed::net::kInvalidSocketHandle && tcp_reg_events != 0) {
                 (void)poller.remove(tcp_reg_handle);
             }
             tcp_reg_handle = feed::net::kInvalidSocketHandle;
+            tcp_reg_gen = cur_gen;
             tcp_reg_events = 0;
             return;
         }
         const uint32_t want = tcp_client.desired_poll_events();
-        if (cur != tcp_reg_handle) {
+        if (cur != tcp_reg_handle || cur_gen != tcp_reg_gen) {
             if (tcp_reg_handle != feed::net::kInvalidSocketHandle && tcp_reg_events != 0) {
                 (void)poller.remove(tcp_reg_handle);
             }
             if (poller.add(cur, want, kTagTcp)) {
                 tcp_reg_handle = cur;
+                tcp_reg_gen = cur_gen;
                 tcp_reg_events = want;
             }
         } else if (want != tcp_reg_events) {

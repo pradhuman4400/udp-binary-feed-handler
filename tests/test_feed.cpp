@@ -1119,26 +1119,30 @@ void test_tcp_recovery_pipelining_retry_reconnect() {
 
     feed::net::Poller poller;
     std::uintptr_t reg_h = client.raw_handle();
+    uint64_t reg_gen = client.socket_generation();
     uint32_t reg_ev = client.desired_poll_events();
     CHECK(poller.add(reg_h, reg_ev, 1));
 
     auto sync = [&]() {
         const std::uintptr_t cur = client.raw_handle();
+        const uint64_t cur_gen = client.socket_generation();
         if (cur == feed::net::kInvalidSocketHandle) {
             if (reg_h != feed::net::kInvalidSocketHandle && reg_ev != 0) {
                 (void)poller.remove(reg_h);
             }
             reg_h = feed::net::kInvalidSocketHandle;
+            reg_gen = cur_gen;
             reg_ev = 0;
             return;
         }
         const uint32_t want = client.desired_poll_events();
-        if (cur != reg_h) {
+        if (cur != reg_h || cur_gen != reg_gen) {
             if (reg_h != feed::net::kInvalidSocketHandle && reg_ev != 0) {
                 (void)poller.remove(reg_h);
             }
             (void)poller.add(cur, want, 1);
             reg_h = cur;
+            reg_gen = cur_gen;
             reg_ev = want;
         } else if (want != reg_ev) {
             (void)poller.modify(cur, want, 1);
@@ -1223,6 +1227,7 @@ void test_tcp_recovery_pipelining_retry_reconnect() {
     // Trigger EOF / transport failure on the old connection and recover [35..39].
     CHECK(client.enqueue_gap(feed::GapRange{35, 39}));
     client.flush_pending_requests(clock_ms);
+    sync();
     const auto reconn_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
     while (got_seqs.size() < 5 && std::chrono::steady_clock::now() < reconn_deadline) {
         server.poll_once(1);

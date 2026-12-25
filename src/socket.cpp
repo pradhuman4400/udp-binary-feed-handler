@@ -867,7 +867,12 @@ bool Poller::remove(std::uintptr_t handle) noexcept {
         if (handles_[i] == handle) {
 #if defined(__linux__)
             if (::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, to_native(handle), nullptr) != 0) {
-                return false;
+                const int err = native_last_error();
+                // Closing an fd auto-removes it from epoll; still drop our stale slot
+                // so a subsequently reused fd number is re-added with EPOLL_CTL_ADD.
+                if (err != EBADF && err != ENOENT) {
+                    return false;
+                }
             }
 #endif
             const std::size_t last = count_ - 1;

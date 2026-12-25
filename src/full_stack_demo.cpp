@@ -448,6 +448,7 @@ int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_co
     }
     uint32_t tcp_reg_events = tcp_client.desired_poll_events();
     std::uintptr_t tcp_reg_handle = tcp_client.raw_handle();
+    uint64_t tcp_reg_gen = tcp_client.socket_generation();
     if (!poller.add(tcp_reg_handle, tcp_reg_events, kTagTcp)) {
         std::fprintf(stderr, "Failed to add TCP socket to Poller\n");
         return 1;
@@ -700,11 +701,13 @@ int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_co
 
     auto sync_tcp = [&]() {
         const std::uintptr_t cur_handle = tcp_client.raw_handle();
+        const uint64_t cur_gen = tcp_client.socket_generation();
         if (cur_handle == feed::net::kInvalidSocketHandle) {
             if (tcp_reg_handle != feed::net::kInvalidSocketHandle && tcp_reg_events != 0) {
                 (void)poller.remove(tcp_reg_handle);
             }
             tcp_reg_handle = feed::net::kInvalidSocketHandle;
+            tcp_reg_gen = cur_gen;
             tcp_reg_events = 0;
             return;
         }
@@ -712,16 +715,19 @@ int run_pipeline(const Config& cfg, double tsc_ghz, int feed_core, int engine_co
         if (want == 0 && tcp_reg_events != 0) {
             (void)poller.remove(tcp_reg_handle);
             tcp_reg_handle = feed::net::kInvalidSocketHandle;
+            tcp_reg_gen = cur_gen;
             tcp_reg_events = 0;
-        } else if (cur_handle != tcp_reg_handle) {
+        } else if (cur_handle != tcp_reg_handle || cur_gen != tcp_reg_gen) {
             if (tcp_reg_handle != feed::net::kInvalidSocketHandle && tcp_reg_events != 0) {
                 (void)poller.remove(tcp_reg_handle);
             }
             if (poller.add(cur_handle, want, kTagTcp)) {
                 tcp_reg_handle = cur_handle;
+                tcp_reg_gen = cur_gen;
                 tcp_reg_events = want;
             } else {
                 tcp_reg_handle = feed::net::kInvalidSocketHandle;
+                tcp_reg_gen = cur_gen;
                 tcp_reg_events = 0;
             }
         } else if (want != tcp_reg_events) {
